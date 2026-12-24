@@ -2527,7 +2527,7 @@ static void sc8547_vooc_arm_hw(struct sc8547a_device *sc)
 		sc8547_reset_voocphy(sc);
 		sc8547_slave_reset();
 		wcd939x_usbss_dpdm_switch_fast_charge(false);
-		sc->auto_state = SC_AUTO_DECLINED;
+		sc->auto_state = SC_AUTO_DONE;	/* says nothing about the source */
 		sc8547_serial_end(sc, "phy-arm-failed");
 		return;
 	}
@@ -2602,11 +2602,11 @@ static void sc8547_auto_reservo(struct sc8547a_device *sc, const char *why)
 		return;
 	}
 
-	if (sc->auto_reservo_cnt >= SC8547_AUTO_RESERVO_MAX) {
+	if (!erhai_svooc_reservo_take(&sc->auto_reservo_cnt,
+				      SC8547_AUTO_RESERVO_MAX)) {
 		sc8547_auto_finish(sc, "retry-exhausted");
 		return;
 	}
-	sc->auto_reservo_cnt++;
 	sc->auto_ident_retries = 0; /* This recovery owns a fresh set of identify windows. */
 	sc->rehandshakes++;
 	sc->awaiting_rehandshake = true;
@@ -2619,7 +2619,7 @@ static void sc8547_auto_reservo(struct sc8547a_device *sc, const char *why)
 	sc->fastchg_enable = false;
 	sc->fastchg_deliver = false;
 	sc8547_vooc_arm_hw(sc);
-	if (sc->auto_state == SC_AUTO_DECLINED)
+	if (sc->auto_state == SC_AUTO_DONE)
 		return;
 	sc->auto_state = SC_AUTO_IDENTIFY;
 	sc->auto_identify_deadline = jiffies +
@@ -2661,7 +2661,7 @@ static bool sc8547_auto_identify_retry(struct sc8547a_device *sc)
 		 sc->auto_ident_retries + 1, identify_retries, sc->responded, sc->vooc_saw_any);
 	sc->auto_ident_retries++;
 	sc8547_vooc_arm_hw(sc);		/* re-init PHY + resend handshake */
-	if (sc->auto_state == SC_AUTO_DECLINED)	/* DP alt-mode owns the switch */
+	if (sc->auto_state == SC_AUTO_DONE)	/* DP alt-mode owns the switch */
 		return false;
 	sc->auto_state = SC_AUTO_IDENTIFY;
 	sc->auto_identify_deadline = jiffies + msecs_to_jiffies(identify_ms);
@@ -3337,6 +3337,7 @@ void sc8547a_detached(void)
 		b->tripped = false;
 		sc8547_master_dev->responded = 0;
 		sc8547_master_dev->rehandshakes = sc8547_master_dev->recoveries_answered = 0;
+		sc8547_master_dev->auto_reservo_cnt = 0;
 		sc8547_master_dev->missed_asks = 0;
 		sc8547_master_dev->rx_errors = sc8547_master_dev->tx_errors = 0;
 		sc8547_master_dev->ufcs_handshake_tried = false;
@@ -3395,7 +3396,6 @@ int sc8547a_serial_session(bool enable)
 		sc->awaiting_rehandshake = false;
 		sc8547_serial_clear_sample(sc);
 		sc->model_received = false;
-		sc->auto_reservo_cnt = 0;
 		sc->slave_low_cnt = 0;
 		sc->vooc_started = true;
 		mod_delayed_work(system_wq, &sc->attach_work,

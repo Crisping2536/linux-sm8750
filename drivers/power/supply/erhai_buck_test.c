@@ -14,6 +14,7 @@
 #include <linux/jiffies.h>
 
 #include "erhai_buck.h"
+#include "erhai_charge_curve.h"
 
 struct erhai_stall_sample {
 	unsigned int t;		/* seconds */
@@ -211,6 +212,31 @@ static void erhai_stall_vendor_charge_time(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, erhai_buck_charge_time(&b, erhai_stall_jiffies(t + limit + 8)));
 }
 
+/*
+ * SUPERVOOC re-handshake budget: four retries per attachment, exhausted on the
+ * fifth attempt (resetting the counter for the post-backoff session).
+ */
+static void erhai_svooc_reservo_budget(struct kunit *test)
+{
+	int count = 0;
+
+	/* Three retries before an adapter VBUS reset leaves one retry. */
+	KUNIT_EXPECT_TRUE(test, erhai_svooc_reservo_take(&count, 4));
+	KUNIT_EXPECT_TRUE(test, erhai_svooc_reservo_take(&count, 4));
+	KUNIT_EXPECT_TRUE(test, erhai_svooc_reservo_take(&count, 4));
+	KUNIT_EXPECT_EQ(test, count, 3);
+
+	/* Still attached across a VBUS reset: only 1 retry left before backoff. */
+	KUNIT_EXPECT_TRUE(test, erhai_svooc_reservo_take(&count, 4));
+	KUNIT_EXPECT_EQ(test, count, 4);
+	KUNIT_EXPECT_FALSE(test, erhai_svooc_reservo_take(&count, 4));
+	KUNIT_EXPECT_EQ(test, count, 0);
+
+	/* Next session after backoff gets a fresh four-retry budget. */
+	KUNIT_EXPECT_TRUE(test, erhai_svooc_reservo_take(&count, 4));
+	KUNIT_EXPECT_EQ(test, count, 1);
+}
+
 static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_waits_two_heartbeats),
 	KUNIT_CASE(erhai_stall_backs_off),
@@ -219,6 +245,7 @@ static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_replay_pc_port),
 	KUNIT_CASE(erhai_stall_ignores_load_swings),
 	KUNIT_CASE(erhai_stall_vendor_charge_time),
+	KUNIT_CASE(erhai_svooc_reservo_budget),
 	{}
 };
 
