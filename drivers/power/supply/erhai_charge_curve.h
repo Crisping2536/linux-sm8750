@@ -113,4 +113,19 @@ static inline unsigned int erhai_curve_start(const struct erhai_charge_curve *cu
 			break;
 	return i;
 }
+
+/*
+ * Advance the SUPERVOOC re-handshake retry budget. Returns true if another
+ * re-handshake is allowed, or false when exhausted (resetting the counter so
+ * the next session after backoff starts with a fresh budget).
+ */
+static inline bool erhai_svooc_reservo_take(int *count, int max_retries)
+{
+	if (*count >= max_retries) {
+		*count = 0;
+		return false;
+	}
+	(*count)++;
+	return true;
+}
 #endif
