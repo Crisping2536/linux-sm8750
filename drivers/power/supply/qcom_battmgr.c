@@ -587,6 +587,7 @@ struct qcom_battmgr {
 	unsigned int suspend_route;
 	unsigned int tail_route;
 	bool tail_owned;
+	bool tail_warm;
 	unsigned int recharge_samples;
 	unsigned long recharge_at;
 	unsigned long serial_tail_check_at;
@@ -1815,7 +1816,7 @@ static bool qcom_battmgr_tail_owned(struct qcom_battmgr *b)
 		b->recharge_at = jiffies;
 		if (b->buck.phase == ERHAI_BUCK_OFF)
 			erhai_buck_start(&b->buck, jiffies);
-		erhai_buck_pump_done(&b->buck, jiffies);
+		erhai_buck_pump_done(&b->buck, jiffies, READ_ONCE(b->tail_warm));
 	}
 	/* A voltage dip during the FFC wait or its disabled idle interval
 	 * is not recharge. Only check_rechg after AP full releases this latch.
@@ -1823,7 +1824,7 @@ static bool qcom_battmgr_tail_owned(struct qcom_battmgr *b)
 	return b->tail_owned;
 }
 
-void erhai_charge_tail_complete(unsigned int route)
+void erhai_charge_tail_complete(unsigned int route, bool warm)
 {
 	guard(mutex)(&erhai_bridge_lock);
 	if (erhai_battmgr) {
@@ -1831,6 +1832,7 @@ void erhai_charge_tail_complete(unsigned int route)
 			WRITE_ONCE(erhai_battmgr->serial_tail_check_at,
 				   jiffies + msecs_to_jiffies(3000));
 		WRITE_ONCE(erhai_battmgr->tail_route, route);
+		WRITE_ONCE(erhai_battmgr->tail_warm, warm);
 		set_bit(PD_EVENT_TAIL, &erhai_battmgr->pd_events);
 	}
 }
@@ -2202,6 +2204,7 @@ static unsigned int qcom_battmgr_buck_tick(struct qcom_battmgr *b)
 	if (b->buck.recharged) {
 		b->buck.recharged = false;
 		b->tail_owned = false;
+		WRITE_ONCE(b->tail_warm, false);
 		qcom_battmgr_restore_route(b, READ_ONCE(b->tail_route));
 		if (b->pps_ops)
 			b->pps_ops->recharge(b->pps_data);
@@ -2371,6 +2374,7 @@ read_source:
 			battmgr->tail_owned = false;
 			WRITE_ONCE(battmgr->serial_tail_check_at, 0);
 			WRITE_ONCE(battmgr->tail_route, 0);
+			WRITE_ONCE(battmgr->tail_warm, false);
 		}
 		battmgr->recharge_samples = 0;
 		battmgr->stable_seen = false;

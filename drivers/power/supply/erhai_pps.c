@@ -1106,7 +1106,9 @@ static void pps_poll(struct erhai_pps *p)
 		if (!cell_ma) {
 			/* As the stock CHG_FULL vote, hand the cell to the buck tail. */
 			if (p->cell_full)
-				erhai_charge_tail_complete(p->ufcs ? ERHAI_UFCS : ERHAI_PPS);
+				erhai_charge_tail_complete(p->ufcs ? ERHAI_UFCS : ERHAI_PPS,
+							   p->temp_ddc >= ERHAI_WARM_TAIL_TEMP ||
+							   p->curve_temp >= ERHAI_WARM_TAIL_TEMP);
 			pps_exit(p, p->cell_full ? "cell full" : "battery limit");
 			return;
 		}
@@ -1333,7 +1335,9 @@ fail:
 		}
 		if (rc) {
 			if (rc == -ENODATA)
-				erhai_charge_tail_complete(p->ufcs ? ERHAI_UFCS : ERHAI_PPS);
+				erhai_charge_tail_complete(p->ufcs ? ERHAI_UFCS : ERHAI_PPS,
+							   p->temp_ddc >= ERHAI_WARM_TAIL_TEMP ||
+							   p->curve_temp >= ERHAI_WARM_TAIL_TEMP);
 			pps_exit(p, rc == -ENODATA ? "cell taper complete" : PPS_EXIT_REASON_SET_FAIL);
 			return;
 		}
