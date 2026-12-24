@@ -14,6 +14,7 @@
 #include <linux/jiffies.h>
 
 #include "erhai_buck.h"
+#include "erhai_cell_envelope.h"
 
 struct erhai_stall_sample {
 	unsigned int t;		/* seconds */
@@ -211,6 +212,45 @@ static void erhai_stall_vendor_charge_time(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, erhai_buck_charge_time(&b, erhai_stall_jiffies(t + limit + 8)));
 }
 
+/*
+ * From 21 to 35 C (210..349 deci-C), higher-SOC plug-ins start at the top of
+ * the ladder so live cell voltage picks the step, matching a charge from low
+ * SOC. Below 21 C and above 35 C the stock SOC-tiered rows stay intact.
+ */
+static void erhai_envelope_normal_temp_starts_at_top(struct kunit *test)
+{
+	const struct erhai_charge_step *low_soc, *high_soc;
+	int soc, temp;
+
+	low_soc = erhai_cell_entry(35, 250, 4150);
+	KUNIT_ASSERT_NOT_NULL(test, low_soc);
+	KUNIT_EXPECT_EQ(test, low_soc->ma, 6100);
+
+	for (temp = 210; temp <= 349; temp += 139) {
+		for (soc = 60; soc <= 100; soc += 20) {
+			high_soc = erhai_cell_entry(soc, temp, 4150);
+			KUNIT_ASSERT_NOT_NULL(test, high_soc);
+			KUNIT_EXPECT_EQ(test, high_soc->ma, low_soc->ma);
+		}
+	}
+
+	/* Below 21 C (18 C / 20.9 C): stock SOC-tiered rows stay. */
+	high_soc = erhai_cell_entry(60, 180, 4150);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 3000);
+	high_soc = erhai_cell_entry(60, 209, 4150);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 3000);
+
+	/* Above 35 C (35.0 C / 38 C): stock SOC-tiered rows stay. */
+	high_soc = erhai_cell_entry(60, 350, 4150);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 3500);
+	high_soc = erhai_cell_entry(60, 380, 4150);
+	KUNIT_ASSERT_NOT_NULL(test, high_soc);
+	KUNIT_EXPECT_EQ(test, high_soc->ma, 3500);
+}
+
 static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_waits_two_heartbeats),
 	KUNIT_CASE(erhai_stall_backs_off),
@@ -219,6 +259,7 @@ static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_replay_pc_port),
 	KUNIT_CASE(erhai_stall_ignores_load_swings),
 	KUNIT_CASE(erhai_stall_vendor_charge_time),
+	KUNIT_CASE(erhai_envelope_normal_temp_starts_at_top),
 	{}
 };
 
