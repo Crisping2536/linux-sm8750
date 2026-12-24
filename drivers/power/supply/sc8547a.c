@@ -2948,7 +2948,9 @@ static void sc8547_attach_work(struct work_struct *work)
 		    (!gret && gvbat >= SC8547_CELL_OVP_MV) ||
 		    !sc8547_auto_update_curve(sc, gsoc, gtemp, cvbat, cibus_total, false)) {
 			if (!gret && gtemp >= 0 && gtemp < 510 && gvbat >= SC8547_CELL_OVP_MV) {
-				erhai_charge_tail_complete(ERHAI_SERIAL);
+				erhai_charge_tail_complete(ERHAI_SERIAL,
+							   gtemp >= ERHAI_WARM_TAIL_TEMP ||
+							   sc->curve_temp >= ERHAI_WARM_TAIL_TEMP);
 				sc8547_auto_finish(sc, "buck-tail");
 			} else {
 				sc8547_auto_finish(sc, "cell-envelope-or-adc");
@@ -2967,7 +2969,9 @@ static void sc8547_attach_work(struct work_struct *work)
 		low_full = sc->cp_enabled &&
 			erhai_svooc_lcf_update(&sc->lcf, gtemp, gvbat, ibat, jiffies);
 		if (sc->curve_full_count > 5 || low_full) {
-			erhai_charge_tail_complete(ERHAI_SERIAL);
+			erhai_charge_tail_complete(ERHAI_SERIAL,
+						   gtemp >= ERHAI_WARM_TAIL_TEMP ||
+						   sc->curve_temp >= ERHAI_WARM_TAIL_TEMP);
 			sc8547_auto_finish(sc, low_full ? "low-current-full" : "cp-voltage-full");
 			goto reschedule;
 		}

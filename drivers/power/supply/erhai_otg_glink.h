@@ -59,7 +59,9 @@ int erhai_otg_adsp_prop_get(u32 opcode, u32 property);
 int erhai_otg_adsp_prop_set(u32 opcode, u32 property, u32 value);
 void erhai_charge_recheck(void);
 void erhai_charge_try_recheck(void);
-void erhai_charge_tail_complete(unsigned int route);
+/* Warm-range hysteresis floor (enters at 440, returns at 430 deci-C). */
+#define ERHAI_WARM_TAIL_TEMP 430
+void erhai_charge_tail_complete(unsigned int route, bool warm);
 bool erhai_otg_charge_inhibited(void);
 struct pmic_glink_client *
 erhai_otg_glink_client_register_sibling(struct device *consumer, u32 id,

@@ -211,6 +211,61 @@ static void erhai_stall_vendor_charge_time(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, erhai_buck_charge_time(&b, erhai_stall_jiffies(t + limit + 8)));
 }
 
+/*
+ * A pump session that ended early due to warm-full (>=44 C at >4.13 V) stays
+ * in buck tail at 42 C and unlocks pump re-entry once the cell cools to
+ * <=40 C below recharge_mv. A normal-temperature tail or a cell already above
+ * recharge_mv stays in buck tail.
+ */
+static void erhai_buck_warm_tail_reentry(struct kunit *test)
+{
+	struct erhai_buck b;
+	struct erhai_buck_sample s = {
+		.mv = 4140, .ma = 1500, .temp = 440, .soc = 60, .qualified = true,
+	};
+
+	/* Warm-full exit at 44 C / 4.14 V -> FFC_WAIT -> BUCK_NORMAL. */
+	b = (struct erhai_buck){};
+	erhai_buck_start(&b, erhai_stall_jiffies(0));
+	erhai_buck_pump_done(&b, erhai_stall_jiffies(0), true);
+	KUNIT_EXPECT_EQ(test, b.phase, ERHAI_FFC_WAIT);
+	erhai_buck_update(&b, &s, erhai_stall_jiffies(16));
+	KUNIT_EXPECT_EQ(test, b.phase, ERHAI_BUCK_NORMAL);
+	KUNIT_EXPECT_FALSE(test, b.recharged);
+
+	/* Still 42 C: stay in buck tail. */
+	s.temp = 420;
+	erhai_buck_update(&b, &s, erhai_stall_jiffies(24));
+	KUNIT_EXPECT_FALSE(test, b.recharged);
+	KUNIT_EXPECT_TRUE(test, b.tail_warm);
+
+	/* Cooled to 40 C (400 deci-C) below recharge_mv: unlock pump re-entry. */
+	s.temp = 400;
+	erhai_buck_update(&b, &s, erhai_stall_jiffies(32));
+	KUNIT_EXPECT_TRUE(test, b.recharged);
+	KUNIT_EXPECT_FALSE(test, b.tail_warm);
+
+	/* Normal-temperature tail must not unlock early at 40 C. */
+	b = (struct erhai_buck){};
+	erhai_buck_start(&b, erhai_stall_jiffies(0));
+	erhai_buck_pump_done(&b, erhai_stall_jiffies(0), false);
+	s.temp = 400;
+	erhai_buck_update(&b, &s, erhai_stall_jiffies(16));
+	erhai_buck_update(&b, &s, erhai_stall_jiffies(24));
+	KUNIT_EXPECT_FALSE(test, b.recharged);
+
+	/* Warm tail with cell already above recharge_mv (4395 > 4370) stays in tail. */
+	b = (struct erhai_buck){};
+	erhai_buck_start(&b, erhai_stall_jiffies(0));
+	erhai_buck_pump_done(&b, erhai_stall_jiffies(0), true);
+	s.mv = 4395;
+	s.temp = 440;
+	erhai_buck_update(&b, &s, erhai_stall_jiffies(16));
+	s.temp = 400;
+	erhai_buck_update(&b, &s, erhai_stall_jiffies(24));
+	KUNIT_EXPECT_FALSE(test, b.recharged);
+}
+
 static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_waits_two_heartbeats),
 	KUNIT_CASE(erhai_stall_backs_off),
@@ -219,6 +274,7 @@ static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_replay_pc_port),
 	KUNIT_CASE(erhai_stall_ignores_load_swings),
 	KUNIT_CASE(erhai_stall_vendor_charge_time),
+	KUNIT_CASE(erhai_buck_warm_tail_reentry),
 	{}
 };
 

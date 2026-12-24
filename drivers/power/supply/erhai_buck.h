@@ -12,6 +12,12 @@
  */
 /* oplus_chg_comm.c VBAT_COLD_WARM_COMP, used by check_allow_set_fv. */
 #define ERHAI_BUCK_WARM_FV_MARGIN_MV 10
+/*
+ * Pump re-entry threshold after a warm-full exit (>=44 C at >4.13 V):
+ * stock lifts WARM_FULL_VOTER at 43 C, but full pump current lifts the
+ * gauge reading by ~4 C, so wait until <=40 C (400 deci-C).
+ */
+#define ERHAI_BUCK_WARM_REENTRY_TEMP 400
 
 enum erhai_buck_phase {
 	ERHAI_BUCK_OFF,
@@ -29,7 +35,7 @@ struct erhai_buck_sample {
 
 struct erhai_buck {
 	enum erhai_buck_phase phase;
-	bool ffc_used, disable, recharged, over_voltage;
+	bool ffc_used, disable, recharged, over_voltage, tail_warm;
 	unsigned int step, voltage_count, current_count;
 	unsigned int sw_count, hw_count, recharge_count, over_count;
 	int temp_region, ffc_region, temp_boundary, temp_offset;
@@ -123,23 +129,39 @@ static inline void erhai_buck_start(struct erhai_buck *b, unsigned long now)
 	b->temp_region = -1;
 	b->ffc_region = -1;
 	b->recharged = false;
+	b->tail_warm = false;
 	b->next_sample = now;
 	b->charge_since = now;
 	b->time_limited = false;
 }
 
-static inline void erhai_buck_pump_done(struct erhai_buck *b, unsigned long now)
+static inline void erhai_buck_pump_done(struct erhai_buck *b, unsigned long now,
+					bool warm)
 {
 	/* FASTCHG_VOTER remains an output-disable vote until ffc_start_work. */
 	b->phase = b->ffc_used ? ERHAI_BUCK_NORMAL : ERHAI_FFC_WAIT;
 	b->ffc_used = true;
 	b->recharged = false;
+	b->tail_warm = warm;
 	b->disable = b->phase == ERHAI_FFC_WAIT;
 	b->step = b->voltage_count = b->current_count = 0;
 	b->sw_count = b->hw_count = b->recharge_count = 0;
 	b->ffc_region = -1;
 	b->wait_until = now + msecs_to_jiffies(15000);
 	b->next_sample = now;
+}
+
+static inline void erhai_buck_recharge(struct erhai_buck *b, unsigned long now)
+{
+	b->phase = ERHAI_BUCK_NORMAL;
+	b->sw_count = 0;
+	b->hw_count = 0;
+	b->recharge_count = 0;
+	b->recharged = true;
+	b->tail_warm = false;
+	/* check_rechg restarts the charge timeout. */
+	b->charge_since = now;
+	b->time_limited = false;
 }
 
 static inline void erhai_buck_update(struct erhai_buck *b,
@@ -212,18 +234,21 @@ static inline void erhai_buck_update(struct erhai_buck *b,
 			b->recharge_count++;
 		else
 			b->recharge_count = 0;
-		if (b->recharge_count > 5) {
-			b->phase = ERHAI_BUCK_NORMAL;
-			b->sw_count = b->hw_count = b->recharge_count = 0;
-			b->recharged = true;
-			/* check_rechg restarts the charge timeout. */
-			b->charge_since = now;
-			b->time_limited = false;
-		}
+		if (b->recharge_count > 5)
+			erhai_buck_recharge(b, now);
 		goto limits;
 	}
 	if (b->disable)
 		goto limits;
+	/*
+	 * A pump session at a warm cell ends at 4.13 V, short of full: unlock
+	 * pump re-entry once the cell cools to <=40 C below recharge_mv.
+	 */
+	if (b->tail_warm && s->temp <= ERHAI_BUCK_WARM_REENTRY_TEMP &&
+	    s->mv <= b->recharge_mv) {
+		erhai_buck_recharge(b, now);
+		goto limits;
+	}
 	hw_mv = b->normal_fv_mv + 18;
 	b->hw_count = s->mv > hw_mv ? b->hw_count + 1 : 0;
 	if (s->mv > b->cutoff_mv && s->ma <= b->cutoff_ma)
@@ -242,8 +267,10 @@ static inline void erhai_buck_update(struct erhai_buck *b,
 		b->over_count = 0;
 	}
 limits:
-	if (b->phase == ERHAI_BUCK_FULL)
+	if (b->phase == ERHAI_BUCK_FULL) {
 		b->ffc_used = true;
+		b->tail_warm = false;
+	}
 	b->fv_mv = b->normal_fv_mv - b->fv_decrement;
 	if (b->phase == ERHAI_FFC_FAST) {
 		b->fv_mv = 4630;
