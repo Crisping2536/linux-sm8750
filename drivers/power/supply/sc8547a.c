@@ -456,7 +456,13 @@ struct sc8547a_device {
 	bool allow_sent, buck_ready;
 	int pre_allow_buck_ua;
 	unsigned long allow_deadline;
-	u8 first_request; /* First confirmed ASK_CURRENT of this handshake. */
+	/* The source takes a session's first request as its ceiling. One that
+	 * then stayed above a lower request gets no ceiling above what the
+	 * cell may draw at once.
+	 */
+	bool ceiling_asked;
+	bool adapter_lowers;
+	u8 ceiling_code;
 	u8			ovp_reg;
 	u8			ocp_reg;
 	bool			is_slave;
@@ -504,15 +510,16 @@ struct sc8547a_device {
 	enum sc8547_auto_state	auto_state;
 	unsigned long		auto_identify_deadline;
 	const struct erhai_charge_curve *auto_curve;
-	int curve_temp, curve_sample_temp, curve_entry_temp, curve_entry_soc;
+	int curve_temp, curve_sample_temp, curve_soc;
+	bool curve_tight;	/* cold (<12 C) or warm (>=44 C) */
 	int curve_vbat_mv, cell_vbat_mv;
 	unsigned long curve_next_sample;
 	unsigned int curve_full_count;
 	bool curve_sampled;
 	struct erhai_svooc_lcf lcf;
 	int curve_temp_bounds[6];
-	unsigned int thermal_ma;
-	unsigned int curve_ma;	/* selected CC/CV table */
+	unsigned int temp_ma;	/* the most at this temperature, at any voltage */
+	unsigned int cap_ma;	/* what a trouble of this session left */
 	int			auto_curve_idx;	/* current row (descends only) */
 	bool			auto_protection;
 	unsigned int responded;
@@ -1954,9 +1961,16 @@ static void vooc_handle_is_vbus_ok(struct sc8547a_device *sc)
  * tx0[3:7] and tx1[0:1], MSB first). In observation / stage-1 we request 0; the
  * gated path requests the capped code.
  */
+static u8 sc8547_request_now(const struct sc8547a_device *sc)
+{
+	if (!sc->fastchg_deliver)
+		return 0;
+	return sc->ceiling_asked ? sc->fastchg_curr_code : sc->ceiling_code;
+}
+
 static void vooc_handle_ask_current_level(struct sc8547a_device *sc)
 {
-	u8 cur = sc->fastchg_deliver ? sc->fastchg_curr_code : 0;
+	u8 cur = sc8547_request_now(sc);
 
 	vooc_write_mesg_mask(TX0_DET_BIT3_MASK, &sc->voocphy_tx_buff[0], (cur >> 6) & 1);
 	vooc_write_mesg_mask(TX0_DET_BIT4_MASK, &sc->voocphy_tx_buff[0], (cur >> 5) & 1);
@@ -2112,7 +2126,7 @@ static bool vooc_reply_adapter_mesg(struct sc8547a_device *sc)
 	    (cmd == VOOC_CMD_GET_BATT_VOL && sc8547_set_predata(sc, reply))) {
 		sc->tx_errors++;
 		if (cmd == VOOC_CMD_ASK_CURRENT_LEVEL)
-			sc8547_request_missed(sc, sc->fastchg_curr_code);
+			sc8547_request_missed(sc, sc8547_request_now(sc));
 		return valid;
 	}
 	/* AP VOOC PHY sets IS_VBUS_OK predata after sending allow. */
@@ -2124,7 +2138,7 @@ static bool vooc_reply_adapter_mesg(struct sc8547a_device *sc)
 		sc8547_set_predata(sc, SC8547_IS_VBUS_OK_PREDATA_SVOOC);
 	}
 	if (cmd == VOOC_CMD_ASK_CURRENT_LEVEL) {
-		sc->pending_request = sc->fastchg_deliver ? sc->fastchg_curr_code : 0;
+		sc->pending_request = sc8547_request_now(sc);
 		sc->request_pending = true;
 	}
 	return valid;
@@ -2281,12 +2295,17 @@ static u8 sc8547_adapter_cap(u8 model)
  * temperature re-arm. VOOC_TEMP_RANGE_THD is 10, THD_HIGH is 20;
  * these are not the common buck's BATT_TEMP_HYST.
  */
-#define SC8547_TEMP_RANGE_HYST_DDC 10
-#define SC8547_TEMP_RANGE_HIGH_DDC 20
+#define SC8547_TEMP_RANGE_HYST_DDC	10
+#define SC8547_TEMP_RANGE_HIGH_DDC	20
+#define SC8547_COLD_TEMP_DDC		120
+#define SC8547_WARM_TEMP_DDC		440
+
 static int sc8547_curve_temperature(struct sc8547a_device *sc, int temp,
 				    int soc, bool entering)
 {
-	static const int bounds[] = { 50, 120, 160, 210, 350, 440 };
+	static const int bounds[] = {
+		50, SC8547_COLD_TEMP_DDC, 160, 210, 350, SC8547_WARM_TEMP_DDC
+	};
 	unsigned int region, previous;
 	int low, high, margin;
 
@@ -2324,68 +2343,47 @@ static int sc8547_curve_temperature(struct sc8547a_device *sc, int temp,
 	return min(max(temp, low), high);
 }
 
-/* oplus_chg_vooc rang_rise/drop_update and fastchg_range_switch.
- * The low-temperature transitions below are renegotiated up to 90%
- * SOC; crossing into/out of warm is renegotiated at any SOC. This
- * chooses between in-session derating and a new handshake, never
- * between admitting and refusing a high-SOC source.
- */
-static bool sc8547_new_temperature_session(int old, int next, int soc)
-{
-	if (next == old || next < 0 || next >= 510)
-		return false;
-	if ((old < 440) != (next < 440))
-		return true;
-	if (soc > 90)
-		return false;
-	if (next < old)
-		return old >= 120 && next < 120;
-	return (old < 120 && next >= 120) || (old < 160 && next >= 160) ||
-	       (old < 210 && next >= 210);
-}
-
-/* Select the SOC/temperature table once per handshake. The AP VOOC
- * PHY descends its voltage rows after four 500 ms observations.
+/*
+ * The temperature's table applies within the session, with no new handshake:
+ * the current itself moves the reading by up to 4 C, and a handshake takes it
+ * away. The SOC row is the handshake's, taken again as the cell turns cold or
+ * warm. Rows descend after four 500 ms observations.
  */
 static bool sc8547_auto_update_curve(struct sc8547a_device *sc, int soc, int temp,
 				     int mv, int ibus, bool entering)
 {
-	const struct erhai_charge_curve *curve;
+	const struct erhai_charge_curve *curve, *raw;
 	const struct erhai_charge_step *step;
-	const struct erhai_charge_curve *raw, *thermal;
 	unsigned int limit, previous_code = sc->fastchg_curr_code;
-	bool new_table;
+	bool tight;
 
 	sc->curve_sampled = false;
 	sc->curve_vbat_mv = mv;
-	if (entering || !sc->auto_curve)
-		sc->curve_entry_soc = soc;
-	raw = erhai_curve_select(svooc_curves, sc->curve_entry_soc, temp);
+	entering = entering || !sc->auto_curve;
+	tight = temp < SC8547_COLD_TEMP_DDC || temp >= SC8547_WARM_TEMP_DDC;
+	if (entering || (tight && !sc->curve_tight))
+		sc->curve_soc = soc;
+	sc->curve_tight = tight;
+	raw = erhai_curve_select(svooc_curves, sc->curve_soc, temp);
 	sc->curve_sample_temp = temp;
-	sc->curve_temp = sc8547_curve_temperature(sc, temp, soc, entering || !sc->auto_curve);
-	if (entering || !sc->auto_curve)
-		sc->curve_entry_temp = sc->curve_temp;
-	/* current_max follows the handshake's voltage curve; changing
-	 * temperature votes must not replace it with a colder CC ceiling.
-	 * batt_soc_plugin is captured at handshake entry too; crossing a
-	 * SOC boundary must not replace the voltage curve or its thermal vote.
-	 */
-	curve = erhai_curve_select(svooc_curves, sc->curve_entry_soc, sc->curve_entry_temp);
-	thermal = erhai_curve_select(svooc_curves, sc->curve_entry_soc, sc->curve_temp);
+	sc->curve_temp = sc8547_curve_temperature(sc, temp, soc, entering);
+	curve = erhai_curve_select(svooc_curves, sc->curve_soc, sc->curve_temp);
 	/* vooc_high_temp (entry) and over_high_temp (running). */
-	if (!raw || !curve || !thermal || mv <= SC8547_CELL_MIN_VALID_MV ||
+	if (!raw || !curve || mv <= SC8547_CELL_MIN_VALID_MV ||
 	    (entering && mv >= min(erhai_cell_cv(temp), erhai_cell_cv(sc->curve_temp))))
 		return false;
 
-	new_table = entering || !sc->auto_curve || sc->auto_curve->steps != curve->steps;
-	if (new_table) {
+	if (entering) {
+		erhai_svooc_lcf_start(&sc->lcf, temp, jiffies);
+		sc->curve_full_count = 0;
+		sc->cap_ma = SC8547_AUTO_CODE_CEILING * 100;
+	}
+	if (entering || sc->auto_curve->steps != curve->steps) {
 		sc->auto_curve = curve;
 		sc->auto_curve_idx = erhai_curve_start(curve, mv, true);
 		sc->auto_step_cnt = 0;
 		sc->auto_taper_cnt = 0;
-		sc->curve_full_count = 0;
 		sc->curve_next_sample = jiffies + msecs_to_jiffies(SC8547_CURVE_SAMPLE_MS);
-		erhai_svooc_lcf_start(&sc->lcf, temp, jiffies);
 	} else if (time_after_eq(jiffies, sc->curve_next_sample)) {
 		sc->curve_sampled = true;
 		sc->curve_next_sample = jiffies + msecs_to_jiffies(SC8547_CURVE_SAMPLE_MS);
@@ -2399,30 +2397,24 @@ static bool sc8547_auto_update_curve(struct sc8547a_device *sc, int soc, int tem
 			sc->auto_step_cnt = 0;
 		}
 	}
-	/* AP PHY current_max descends with the curve. current_batt_temp is
-	 * a separate, reversible vote (oplus_ap_voocphy.c:5316-5324).
-	 * Never burn a transient raw-temperature clamp into current_max.
-	 */
-	limit = curve->steps[sc->auto_curve_idx].ma;
-	sc->curve_ma = entering ? limit : min(sc->curve_ma, limit);
-	sc->thermal_ma = thermal->steps != curve->steps ?
-		thermal->steps[erhai_curve_start(thermal, mv, true)].ma : curve->steps[0].ma;
+	/* The reading itself holds at once, ahead of its range's hysteresis. */
+	sc->temp_ma = min(curve->steps[0].ma, raw->steps[0].ma);
+	limit = min_t(unsigned int, curve->steps[sc->auto_curve_idx].ma, sc->cap_ma);
 	if (raw->steps != curve->steps)
-		sc->thermal_ma = min_t(unsigned int, sc->thermal_ma,
-			raw->steps[erhai_curve_start(raw, mv, true)].ma);
-	limit = min(sc->curve_ma, sc->thermal_ma) / 100;
-	limit = min_t(unsigned int, limit, sc->adapter_cap);
-	/* A source can remember the first ASK_CURRENT as the session ceiling.
-	 * The worker renegotiates if a recovered temperature needs more.
-	 */
-	if (sc->first_request && !entering)
-		limit = min_t(unsigned int, limit, sc->first_request);
-	sc->fastchg_curr_code = limit;
-	if (!entering && previous_code != limit)
-		dev_info(sc->dev, "SVOOC current %u -> %u: temp=%d range=%d entry=%d soc=%d cp=%d cell=%d curve=%u thermal=%u first=%u row=%u\n",
-			 previous_code, limit, temp, sc->curve_temp, sc->curve_entry_temp,
-			 sc->curve_entry_soc, mv, sc->cell_vbat_mv, sc->curve_ma / 100, sc->thermal_ma / 100, sc->first_request,
-			 sc->auto_curve_idx);
+		limit = min_t(unsigned int, limit,
+			      raw->steps[erhai_curve_start(raw, mv, true)].ma);
+	limit = min_t(unsigned int, limit / 100, sc->adapter_cap);
+	if (entering)
+		sc->ceiling_code = sc->adapter_lowers ?
+			min_t(unsigned int,
+			      erhai_curve_most_ma(svooc_curves, sc->curve_soc, mv) / 100,
+			      sc->adapter_cap) : limit;
+	sc->fastchg_curr_code = min_t(u8, limit, sc->ceiling_code);
+	if (!entering && previous_code != sc->fastchg_curr_code)
+		dev_info(sc->dev, "SVOOC current %u -> %u: temp=%d range=%d soc=%d cp=%d cell=%d cap=%u temp_cap=%u ceiling=%u row=%u\n",
+			 previous_code, sc->fastchg_curr_code, temp, sc->curve_temp,
+			 sc->curve_soc, mv, sc->cell_vbat_mv, sc->cap_ma / 100,
+			 sc->temp_ma / 100, sc->ceiling_code, sc->auto_curve_idx);
 	return true;
 }
 
@@ -2440,7 +2432,9 @@ static void sc8547_serial_clear_sample(struct sc8547a_device *sc)
 	sc->master_enabled = sc->slave_enabled = -1;
 	sc->serial_vbus_mv = sc->serial_reg06 = -1;
 	sc->serial_ibat_ma = 0;
-	sc->first_request = sc->serial_request = sc->pending_request = 0;
+	sc->serial_request = 0;
+	sc->pending_request = 0;
+	sc->ceiling_asked = false;
 	sc->request_pending = sc->asked_current = sc->retry_current = false;
 	sc->measure_missed_slot = false;
 	sc->adjust_failures = sc->above_request_count = 0;
@@ -2457,7 +2451,7 @@ static void sc8547_serial_end(struct sc8547a_device *sc, const char *why)
 		 sc->master_enabled, sc->slave_enabled, sc->serial_vbus_mv,
 		 sc->rehandshakes, sc->voocphy_rx_buff, sc->vooc_flag,
 		 sc->cell_vbat_mv, sc->curve_vbat_mv, sc->serial_ibat_ma,
-		 sc->curve_entry_soc, sc->auto_curve_idx, sc->lcf.region);
+		 sc->curve_soc, sc->auto_curve_idx, sc->lcf.region);
 	sc->serial_request = 0;
 	sc->request_pending = sc->measure_missed_slot = false;
 	sc->master_ibus_ma = sc->slave_ibus_ma = -1;
@@ -2777,33 +2771,31 @@ static void sc8547_check_leg_current(struct sc8547a_device *sc, int master, int 
 		return;
 	}
 	if (++sc->leg_over_count == 3) {
-		sc->curve_ma = min(sc->curve_ma, 3000U);
+		sc->cap_ma = min(sc->cap_ma, 3000U);
 		sc->fastchg_curr_code = min_t(u8, sc->fastchg_curr_code, 30);
 	}
 }
 
 static bool sc8547_current_in_range(struct sc8547a_device *sc, int ibat_ma)
 {
-	int bus_ma = ibat_ma / 2;
+	bool prompt_retry, in_range;
 
 	if (time_before(jiffies, sc->next_current_sample))
 		return true;
 	sc->next_current_sample = jiffies + msecs_to_jiffies(1000);
-	if (!sc->cp_enabled || !sc->serial_request || bus_ma <= 1500 ||
-	    bus_ma <= sc->serial_request * 100 + SC8547_REQUEST_MARGIN_MA) {
-		sc->above_request_count = 0;
-		return true;
-	}
-	/* Vendor count starts at ten, prompts at three remaining, reloads
-	 * ten and exits on the following excessive sample with zero left.
-	 */
-	if (++sc->above_request_count == SC8547_OVER_REQUEST_SAMPLES - 3) {
+	in_range = erhai_svooc_over_request_step(&sc->above_request_count,
+						 sc->cp_enabled, sc->serial_request,
+						 sc->temp_ma, ibat_ma,
+						 SC8547_REQUEST_MARGIN_MA,
+						 SC8547_OVER_REQUEST_SAMPLES,
+						 &prompt_retry);
+	if (prompt_retry) {
 		sc->retry_current = true;
 		sc->change_polls = sc->adjust_failures = 0;
-		dev_info(sc->dev, "SVOOC over confirmed code %u: pack %d mA; asking again\n",
-			 sc->serial_request, ibat_ma);
+		dev_info(sc->dev, "SVOOC over confirmed code %u (temp cap %u mA): pack %d mA; asking again\n",
+			 sc->serial_request, sc->temp_ma, ibat_ma);
 	}
-	return sc->above_request_count < 2 * SC8547_OVER_REQUEST_SAMPLES - 2;
+	return in_range;
 }
 
 /* A late frame can arrive between monitor polls. It belongs to a broken
@@ -2888,7 +2880,6 @@ static void sc8547_attach_work(struct work_struct *work)
 		int cvbat = cpbat;
 		int full_mv;
 		bool low_full;
-		int previous_temp = sc->curve_temp;
 
 		/*
 		 * Under dual-CP the master REG_13 reads only its half of the bus
@@ -2960,8 +2951,7 @@ static void sc8547_attach_work(struct work_struct *work)
 		 * The CV end is judged on the CP Vbat, like the curve rows;
 		 * the gauge only enforces the stock battery OVP above.
 		 */
-		full_mv = min(erhai_cell_cv(sc->curve_entry_temp),
-			      min(erhai_cell_cv(gtemp), erhai_cell_cv(sc->curve_temp)));
+		full_mv = min(erhai_cell_cv(gtemp), erhai_cell_cv(sc->curve_temp));
 		if (sc->cp_enabled && sc->curve_sampled)
 			sc->curve_full_count = cpbat > full_mv ? sc->curve_full_count + 1 : 0;
 		low_full = sc->cp_enabled &&
@@ -2969,15 +2959,6 @@ static void sc8547_attach_work(struct work_struct *work)
 		if (sc->curve_full_count > 5 || low_full) {
 			erhai_charge_tail_complete(ERHAI_SERIAL);
 			sc8547_auto_finish(sc, low_full ? "low-current-full" : "cp-voltage-full");
-			goto reschedule;
-		}
-		if (sc8547_new_temperature_session(previous_temp, sc->curve_temp, gsoc)) {
-			sc8547_auto_reservo(sc, "temperature-range");
-			goto reschedule;
-		}
-		if (sc->first_request &&
-		    min_t(unsigned int, min(sc->curve_ma, sc->thermal_ma) / 100, sc->adapter_cap) > sc->first_request) {
-			sc8547_auto_reservo(sc, "temperature-ceiling");
 			goto reschedule;
 		}
 		/* RX_DONE frames are clocked by the source. CHG_EN can remain
@@ -2995,9 +2976,10 @@ static void sc8547_attach_work(struct work_struct *work)
 		}
 		if (sc->adc_over_count) {
 			sc->fastchg_curr_code = max_t(int, SC8547_CURR_CODE_MIN, sc->fastchg_curr_code - 1);
-			sc->curve_ma = min(sc->curve_ma, sc->fastchg_curr_code * 100U);
+			sc->cap_ma = min(sc->cap_ma, sc->fastchg_curr_code * 100U);
 		}
 		if (!sc8547_current_in_range(sc, ibat)) {
+			sc->adapter_lowers = false;
 			sc8547_auto_reservo(sc, "above-request");
 			goto reschedule;
 		}
@@ -3091,7 +3073,7 @@ static void sc8547_attach_work(struct work_struct *work)
 				}
 			}
 			if (sc->slave_trouble) {
-				sc->curve_ma = min(sc->curve_ma, 3000U);
+				sc->cap_ma = min(sc->cap_ma, 3000U);
 				sc->fastchg_curr_code = min_t(u8, sc->fastchg_curr_code, 30);
 				sc->slave_check_pending = false;
 				if (slave_on && sc8547_slave_cp_enable(sc, false)) {
@@ -3156,18 +3138,18 @@ ssize_t sc8547a_serial_describe(char *buf, ssize_t off, bool *active)
 	pump = sc->master_enabled > 0 || sc->slave_enabled > 0 ? 1 :
 		sc->master_enabled < 0 || sc->slave_enabled < 0 ? -1 : 0;
 	return off + sysfs_emit_at(buf, off,
-		"curve_temp=%d sample_temp=%d entry_temp=%d entry_soc=%d curve_vbat_mv=%d cell_vbat_mv=%d lcf_count=%u lcf_region=%d cp_full_count=%u curve_code=%u thermal_code=%u curve_idx=%u warm_boundary=%d "
-		"protocol=supervooc state=%s model=%d allow_sent=%d pre_allow_buck_ua=%d first_request_code=%u target_code=%u request_code=%u request_ma=%u "
+		"curve_temp=%d sample_temp=%d curve_soc=%d curve_vbat_mv=%d cell_vbat_mv=%d lcf_count=%u lcf_region=%d cp_full_count=%u cap_code=%u temp_code=%u curve_idx=%u warm_boundary=%d "
+		"protocol=supervooc state=%s model=%d allow_sent=%d pre_allow_buck_ua=%d ceiling_code=%u target_code=%u request_code=%u request_ma=%u "
 		"pending_code=%d predata=0x%04x above_samples=%u model_rx=0x%02x%02x model_flags=0x%02x%02x "
 		"vbus_mv=%d pump=%d pump_ibus_ma=%d master_ibus_ma=%d slave_ibus_ma=%d "
 		"master_pump=%d slave_pump=%d frame_age_ms=%lld last_rx=0x%02x flags=0x%02x reg06=%d rx_errors=%u tx_errors=%u frame_gap_us=%u max_gap_us=%u "
 		"exits=%u last_exit=%s\n",
-		sc->curve_temp, sc->curve_sample_temp, sc->curve_entry_temp, sc->curve_entry_soc,
+		sc->curve_temp, sc->curve_sample_temp, sc->curve_soc,
 		sc->curve_vbat_mv, sc->cell_vbat_mv, sc->lcf.full_count, sc->lcf.region,
-		sc->curve_full_count, sc->curve_ma / 100, sc->thermal_ma / 100,
+		sc->curve_full_count, sc->cap_ma / 100, sc->temp_ma / 100,
 		sc->auto_curve_idx, sc->curve_temp_bounds[5],
 		serial_state_names[sc->auto_state], sc->model_received ? sc->adapter_model_ver : -1,
-		sc->allow_sent, sc->pre_allow_buck_ua, sc->first_request,
+		sc->allow_sent, sc->pre_allow_buck_ua, sc->ceiling_code,
 		sc->fastchg_deliver ? sc->fastchg_curr_code : 0, sc->serial_request, sc->serial_request * 100,
 		sc->request_pending ? sc->pending_request : -1, sc->serial_predata, sc->above_request_count,
 		sc->model_frames[0], sc->model_frames[1], sc->model_flags[0], sc->model_flags[1],
@@ -3342,6 +3324,7 @@ void sc8547a_detached(void)
 		sc8547_master_dev->ufcs_handshake_tried = false;
 		sc8547_master_dev->first_ufcs_timeout = false;
 		sc8547_master_dev->auto_protection = false;
+		sc8547_master_dev->adapter_lowers = true;
 		sc8547_master_dev->pump_faults = 0;
 	}
 	if (sc8547_slave_dev)
@@ -3443,8 +3426,8 @@ static bool sc8547_voocphy_isr(struct sc8547a_device *sc, u64 arrived_ns)
 		   (sc->vooc_flag & (VOOC_TXDATA_DONE_FLAG | VOOC_RXDATA_DONE_FLAG))) {
 		if (sc->serial_request != sc->pending_request)
 			sc->above_request_count = 0;
-		if (!sc->first_request && sc->pending_request)
-			sc->first_request = sc->pending_request;
+		if (sc->pending_request)
+			sc->ceiling_asked = true;
 		sc->serial_request = sc->pending_request;
 		sc->request_pending = sc->retry_current = false;
 		sc->measure_missed_slot = false;
@@ -3955,6 +3938,7 @@ static int sc8547a_probe(struct i2c_client *client)
 	sc->is_slave = device_property_read_bool(sc->dev, "southchip,secondary") ||
 		       device_property_read_bool(sc->dev, "oplus,slave");
 	sc->fastchg_curr_code = SC8547_CURR_CODE_MIN;
+	sc->adapter_lowers = true;
 	sc->ovp_reg = SC8547_DEFAULT_OVP_REG;
 	sc->ocp_reg = SC8547_DEFAULT_OCP_REG;
 	device_property_read_u8(sc->dev, "sc,vbat-ovp-reg", &sc->ovp_reg);

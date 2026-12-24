@@ -113,4 +113,52 @@ static inline unsigned int erhai_curve_start(const struct erhai_charge_curve *cu
 			break;
 	return i;
 }
+
+/* The most the cell may draw at this SOC and voltage, at any temperature. */
+static inline unsigned int
+erhai_curve_most_ma(const struct erhai_charge_curve curves[][7],
+		    int soc, int mv)
+{
+	unsigned int most = 0;
+	int temp;
+
+	for (temp = 0; ; temp += 10) {
+		const struct erhai_charge_curve *curve =
+			erhai_curve_select(curves, soc, temp);
+		unsigned int ma;
+
+		if (!curve)
+			break;
+		ma = curve->steps[erhai_curve_start(curve, mv, true)].ma;
+		if (ma > most)
+			most = ma;
+	}
+	return most;
+}
+
+/*
+ * copycat_vooc_support (oplus_ap_voocphy.c:3392-3396, 5782-5806):
+ * compare gauge charge current / 2 against both the confirmed ASK_CURRENT
+ * request and the maximum current allowed at the live temperature.
+ * Prompts retry at (samples - 3) and trips at (2 * samples - 2) (= 18 s).
+ */
+static inline bool erhai_svooc_over_request_step(unsigned int *above_count,
+						 bool active, u8 serial_request,
+						 unsigned int temp_ma, int ibat_ma,
+						 unsigned int margin_ma,
+						 unsigned int samples,
+						 bool *prompt_retry)
+{
+	int bus_ma = ibat_ma / 2;
+	int limit_ma = min_t(int, serial_request * 100, temp_ma) + margin_ma;
+
+	*prompt_retry = false;
+	if (!active || !serial_request || bus_ma <= 1500 || bus_ma <= limit_ma) {
+		*above_count = 0;
+		return true;
+	}
+	if (++(*above_count) == samples - 3)
+		*prompt_retry = true;
+	return *above_count < 2 * samples - 2;
+}
 #endif

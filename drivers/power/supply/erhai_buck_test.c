@@ -14,6 +14,7 @@
 #include <linux/jiffies.h>
 
 #include "erhai_buck.h"
+#include "erhai_cell_envelope.h"
 
 struct erhai_stall_sample {
 	unsigned int t;		/* seconds */
@@ -211,6 +212,65 @@ static void erhai_stall_vendor_charge_time(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, erhai_buck_charge_time(&b, erhai_stall_jiffies(t + limit + 8)));
 }
 
+/*
+ * In-session SUPERVOOC temperature tracking: initial ASK_CURRENT uses
+ * erhai_curve_most_ma() across all temperatures so crossing 20 C -> 22 C ->
+ * 19.5 C stays within the session ceiling with 0 re-handshakes / 0 VBUS drops.
+ */
+static void erhai_svooc_temp_ceiling_in_session(struct kunit *test)
+{
+	static const int temps[] = { 200, 220, 195, 220, 195 };
+	unsigned int ceiling = erhai_curve_most_ma(svooc_curves, 50, 3900);
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, ceiling, 6100U);
+	for (i = 0; i < ARRAY_SIZE(temps); i++) {
+		const struct erhai_charge_curve *c =
+			erhai_curve_select(svooc_curves, 50, temps[i]);
+		unsigned int ma;
+
+		KUNIT_ASSERT_NOT_NULL(test, c);
+		ma = c->steps[erhai_curve_start(c, 3900, true)].ma;
+		KUNIT_EXPECT_LE(test, ma, ceiling);
+		if (temps[i] >= 210)
+			KUNIT_EXPECT_EQ(test, ma, 6100U);
+		else
+			KUNIT_EXPECT_EQ(test, ma, 4000U);
+	}
+
+	/* Higher cell voltage trims the ceiling to the matching ladder step. */
+	KUNIT_EXPECT_EQ(test, erhai_curve_most_ma(svooc_curves, 10, 4250), 3900U);
+	KUNIT_EXPECT_EQ(test, erhai_curve_most_ma(svooc_curves, -1, 3900), 0U);
+}
+
+/*
+ * A source that ignores downward requests after taking a high session ceiling
+ * is tripped by the 18 s (2 * 10 - 2) temperature-aware over-request check.
+ */
+static void erhai_svooc_over_request_cutoff(struct kunit *test)
+{
+	unsigned int above = 0, s;
+	bool retry = false, ok = true;
+
+	/* Source kept code 61 (6100 mA bus / 12200 mA pack) at 2 C (temp_ma=3800). */
+	for (s = 1; s <= 17; s++) {
+		ok = erhai_svooc_over_request_step(&above, true, 61, 3800,
+						   12200, 400, 10, &retry);
+		KUNIT_EXPECT_TRUE(test, ok);
+		KUNIT_EXPECT_EQ(test, retry, s == 7);
+	}
+	ok = erhai_svooc_over_request_step(&above, true, 61, 3800,
+					   12200, 400, 10, &retry);
+	KUNIT_EXPECT_FALSE(test, ok);
+	KUNIT_EXPECT_EQ(test, above, 18U);
+
+	/* Within temp_ma + margin (3800 + 400 = 4200 mA bus -> 8400 mA pack) resets. */
+	ok = erhai_svooc_over_request_step(&above, true, 61, 3800,
+					   8400, 400, 10, &retry);
+	KUNIT_EXPECT_TRUE(test, ok);
+	KUNIT_EXPECT_EQ(test, above, 0U);
+}
+
 static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_waits_two_heartbeats),
 	KUNIT_CASE(erhai_stall_backs_off),
@@ -219,6 +279,8 @@ static struct kunit_case erhai_buck_test_cases[] = {
 	KUNIT_CASE(erhai_stall_replay_pc_port),
 	KUNIT_CASE(erhai_stall_ignores_load_swings),
 	KUNIT_CASE(erhai_stall_vendor_charge_time),
+	KUNIT_CASE(erhai_svooc_temp_ceiling_in_session),
+	KUNIT_CASE(erhai_svooc_over_request_cutoff),
 	{}
 };
 
