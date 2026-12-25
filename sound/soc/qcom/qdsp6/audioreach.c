@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (c) 2020, Linaro Limited
 
+#include <linux/firmware.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
@@ -1682,6 +1683,66 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
 	return rc;
 }
 
+static int audioreach_sktune_load_oob(struct q6apm_graph *graph,
+				      const struct audioreach_module *module,
+				      u32 param_id, const char *fw_name)
+{
+	const struct firmware *fw;
+	int rc;
+
+	rc = request_firmware(&fw, fw_name, graph->dev);
+	if (rc) {
+		dev_err(graph->dev, "SKTune (0x%x): failed to load %s (%d)\n",
+			module->instance_id, fw_name, rc);
+		return rc;
+	}
+
+	rc = q6apm_send_oob_cfg(graph->apm, module->instance_id,
+				param_id, fw->data, fw->size);
+	if (rc)
+		dev_err(graph->dev, "SKTune (0x%x): OOB cfg %s (%zu B) failed (%d)\n",
+			module->instance_id, fw_name, fw->size, rc);
+	else
+		dev_dbg(graph->dev, "SKTune (0x%x): loaded %s (%zu B)\n",
+			module->instance_id, fw_name, fw->size);
+	release_firmware(fw);
+	return rc;
+}
+
+static int audioreach_sktune_pre_set_cfg(struct q6apm_graph *graph,
+					 const struct audioreach_module *module)
+{
+	int rc;
+
+	rc = audioreach_sktune_load_oob(graph, module, PARAM_ID_SKTUNE_PRE_CFG,
+					"qcom/sm8750/erhai/sktune_pre.bin");
+	if (rc)
+		return rc;
+
+	return audioreach_send_u32_param(graph, module, PARAM_ID_SKTUNE_PRE_ENABLE, 1);
+}
+
+static int audioreach_sktune_rx_set_cfg(struct q6apm_graph *graph,
+					const struct audioreach_module *module,
+					const struct audioreach_module_config *cfg)
+{
+	int rc;
+
+	rc = audioreach_sktune_load_oob(graph, module, PARAM_ID_SKTUNE_RX_CFG,
+					"qcom/sm8750/erhai/sktune_rx.bin");
+	if (rc)
+		return rc;
+
+	/* Apply board-specific SKTune RX metadata from topology (e.g. PID 0x10013d30/48). */
+	if (module->data) {
+		rc = audioreach_set_module_config(graph, module, cfg);
+		if (rc)
+			return rc;
+	}
+
+	return audioreach_send_u32_param(graph, module, PARAM_ID_SKTUNE_RX_ENABLE, 1);
+}
+
 int audioreach_set_media_format(struct q6apm_graph *graph,
 				const struct audioreach_module *module,
 				const struct audioreach_module_config *cfg)
@@ -1747,6 +1808,15 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 		rc = audioreach_speaker_protection_vi(graph, module, cfg);
 		if (!rc)
 			rc = audioreach_module_enable(graph, module, true);
+		break;
+	case MODULE_ID_AWINIC_SKTUNE_PRE:
+		rc = audioreach_sktune_pre_set_cfg(graph, module);
+		break;
+	case MODULE_ID_AWINIC_SKTUNE_RX:
+		rc = audioreach_sktune_rx_set_cfg(graph, module, cfg);
+		break;
+	case MODULE_ID_AWINIC_SKTUNE_VI:
+		rc = audioreach_send_u32_param(graph, module, PARAM_ID_SKTUNE_VI_ENABLE, 1);
 		break;
 	case MODULE_ID_AUDIO_IF_SOURCE:
 	case MODULE_ID_AUDIO_IF_SINK:
