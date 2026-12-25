@@ -483,53 +483,58 @@ static void audioreach_populate_graph(struct q6apm *apm,
 
 		apm_populate_sub_graph_config(sg_cfg, sg);
 
-		list_for_each_entry(clink, &sg->control_link_list, node) {
-			bool dup = false;
-			int k;
+		if (cl_data) {
+			list_for_each_entry(clink, &sg->control_link_list, node) {
+				bool dup = false;
+				int k;
 
-			/* Both subgraphs usually declare the link, send it once */
-			for (k = 0; k < nlink; k++) {
-				struct apm_control_link_obj *o = &cl_data->link_obj[k];
+				/* Both subgraphs usually declare the link, send it once */
+				for (k = 0; k < nlink; k++) {
+					struct apm_control_link_obj *o = &cl_data->link_obj[k];
 
-				if ((o->peer1_mod_inst_id == clink->peer1_mod_inst_id &&
-				     o->peer1_mod_port_id == clink->peer1_mod_port_id &&
-				     o->peer2_mod_inst_id == clink->peer2_mod_inst_id &&
-				     o->peer2_mod_port_id == clink->peer2_mod_port_id) ||
-				    (o->peer1_mod_inst_id == clink->peer2_mod_inst_id &&
-				     o->peer1_mod_port_id == clink->peer2_mod_port_id &&
-				     o->peer2_mod_inst_id == clink->peer1_mod_inst_id &&
-				     o->peer2_mod_port_id == clink->peer1_mod_port_id)) {
-					dup = true;
-					break;
+					if ((o->peer1_mod_inst_id == clink->peer1_mod_inst_id &&
+					     o->peer1_mod_port_id == clink->peer1_mod_port_id &&
+					     o->peer2_mod_inst_id == clink->peer2_mod_inst_id &&
+					     o->peer2_mod_port_id == clink->peer2_mod_port_id) ||
+					    (o->peer1_mod_inst_id == clink->peer2_mod_inst_id &&
+					     o->peer1_mod_port_id == clink->peer2_mod_port_id &&
+					     o->peer2_mod_inst_id == clink->peer1_mod_inst_id &&
+					     o->peer2_mod_port_id == clink->peer1_mod_port_id)) {
+						dup = true;
+						break;
+					}
 				}
+				if (dup)
+					continue;
+
+				clink_obj = &cl_data->link_obj[nlink++];
+				clink_obj->peer1_mod_inst_id = clink->peer1_mod_inst_id;
+				clink_obj->peer1_mod_port_id = clink->peer1_mod_port_id;
+				clink_obj->peer2_mod_inst_id = clink->peer2_mod_inst_id;
+				clink_obj->peer2_mod_port_id = clink->peer2_mod_port_id;
+				clink_obj->intent_data.prop_id =
+					APM_MODULE_PROP_ID_CTRL_LINK_INTENT_LIST;
+				clink_obj->num_props = 1;
+				clink_obj->num_intents = 0;
+
+				/* Pack the intents that are set into a dense list */
+				for (j = 0; j < MAX_INTENTS; j++) {
+					if (clink->intent[j]) {
+						u32 idx = clink_obj->num_intents++;
+
+						clink_obj->intent_id_list[idx] = clink->intent[j];
+					}
+				}
+
+				/*
+				 * link_obj[] has a fixed stride (MAX_INTENTS slots
+				 * reserved per object), so report the full payload so
+				 * the DSP walks on to the correct next object.
+				 */
+				clink_obj->intent_data.prop_size =
+					sizeof(clink_obj->num_intents) +
+					sizeof(clink_obj->intent_id_list);
 			}
-			if (dup)
-				continue;
-
-			clink_obj = &cl_data->link_obj[nlink++];
-			clink_obj->peer1_mod_inst_id = clink->peer1_mod_inst_id;
-			clink_obj->peer1_mod_port_id = clink->peer1_mod_port_id;
-			clink_obj->peer2_mod_inst_id = clink->peer2_mod_inst_id;
-			clink_obj->peer2_mod_port_id = clink->peer2_mod_port_id;
-			clink_obj->intent_data.prop_id = APM_MODULE_PROP_ID_CTRL_LINK_INTENT_LIST;
-			clink_obj->num_props = 1;
-			clink_obj->num_intents = 0;
-
-			/* Pack the intents that are set into a dense list */
-			for (j = 0; j < MAX_INTENTS; j++) {
-				if (clink->intent[j])
-					clink_obj->intent_id_list[clink_obj->num_intents++] =
-						clink->intent[j];
-			}
-
-			/*
-			 * link_obj[] has a fixed stride (MAX_INTENTS slots
-			 * reserved per object), so report the full payload so
-			 * the DSP walks on to the correct next object.
-			 */
-			clink_obj->intent_data.prop_size =
-				sizeof(clink_obj->num_intents) +
-				sizeof(clink_obj->intent_id_list);
 		}
 
 		list_for_each_entry(container, &sg->container_list, node) {
@@ -569,20 +574,21 @@ static void audioreach_populate_graph(struct q6apm *apm,
 	}
 
 	/* The dedupe above may have packed fewer links */
-	cl_data->num_ctrl_link_cfg = nlink;
+	if (cl_data)
+		cl_data->num_ctrl_link_cfg = nlink;
 }
 
 void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 				 const struct audioreach_graph_info *info)
 {
-	int payload_size, sg_sz, cl_sz, cont_sz, ml_sz, mp_sz, mc_sz;
+	int payload_size, sg_sz, cl_sz = 0, cont_sz, ml_sz, mp_sz, mc_sz;
 	struct apm_mod_control_links_params *clink_params;
 	struct apm_module_param_data  *param_data;
 	struct apm_container_params *cont_params;
 	struct audioreach_container *container;
 	struct apm_sub_graph_params *sg_params;
 	struct apm_mod_conn_list_params *mcon;
-	struct apm_graph_open_params params;
+	struct apm_graph_open_params params = {};
 	struct apm_prop_list_params *mprop;
 	struct audioreach_module *module;
 	struct audioreach_sub_graph *sgs;
@@ -622,7 +628,8 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 	num_modules_list = num_containers;
 	sg_sz = APM_SUB_GRAPH_PSIZE(sg_params, num_sub_graphs);
 	cont_sz = APM_CONTAINER_PSIZE(cont_params, num_containers);
-	cl_sz = APM_MOD_CTRL_LINK_PSIZE(clink_params, num_control_links);
+	if (num_control_links)
+		cl_sz = APM_MOD_CTRL_LINK_PSIZE(clink_params, num_control_links);
 
 	ml_sz = ALIGN(ml_sz, 8);
 
@@ -681,14 +688,16 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 	params.mod_conn_list_data->num_connections = num_connections;
 	p += mc_sz;
 
-	/* Control Links */
-	params.mod_control_links_data = p;
-	param_data = &params.mod_control_links_data->param_data;
-	param_data->module_instance_id = APM_MODULE_INSTANCE_ID;
-	param_data->param_id = APM_PARAM_ID_MODULE_CTRL_LINK_CFG;
-	param_data->param_size = cl_sz - APM_MODULE_PARAM_DATA_SIZE;
-	params.mod_control_links_data->num_ctrl_link_cfg = num_control_links;
-	p += cl_sz;
+	/* Omit empty control-link TLV to preserve GRAPH_OPEN for existing topologies */
+	if (num_control_links) {
+		params.mod_control_links_data = p;
+		param_data = &params.mod_control_links_data->param_data;
+		param_data->module_instance_id = APM_MODULE_INSTANCE_ID;
+		param_data->param_id = APM_PARAM_ID_MODULE_CTRL_LINK_CFG;
+		param_data->param_size = cl_sz - APM_MODULE_PARAM_DATA_SIZE;
+		params.mod_control_links_data->num_ctrl_link_cfg = num_control_links;
+		p += cl_sz;
+	}
 
 	audioreach_populate_graph(apm, info, &params, sg_list, num_sub_graphs);
 
