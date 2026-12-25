@@ -728,17 +728,25 @@ int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
 	if (rc < 0)
 		goto err;
 
+	/* Pairs with smp_store_release(&apm->result.opcode, ...) in apm_callback(). */
 	if (rsp_opcode)
-		rc = wait_event_timeout(*cmd_wait, (result->opcode == hdr->opcode) ||
-					(result->opcode == rsp_opcode),	5 * HZ);
+		rc = wait_event_timeout(*cmd_wait, ({
+			u32 op = smp_load_acquire(&result->opcode); /* order status/handle reads */
+
+			op == hdr->opcode || op == rsp_opcode;
+		}), 5 * HZ);
 	else
-		rc = wait_event_timeout(*cmd_wait, (result->opcode == hdr->opcode), 5 * HZ);
+		rc = wait_event_timeout(*cmd_wait,
+					/* order status/handle reads after opcode */
+					smp_load_acquire(&result->opcode) == hdr->opcode,
+					5 * HZ);
 
 	if (!rc) {
 		dev_err(dev, "CMD timeout for [%x] opcode\n", hdr->opcode);
 		rc = -ETIMEDOUT;
-	} else if (result->status > 0) {
-		dev_err(dev, "DSP returned error[%x] %x\n", hdr->opcode, result->status);
+	} else if (READ_ONCE(result->status) > 0) {
+		dev_err(dev, "DSP returned error[%x] %x\n", hdr->opcode,
+			READ_ONCE(result->status));
 		rc = -EINVAL;
 	} else {
 		/* DSP successfully finished the command */
