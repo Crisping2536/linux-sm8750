@@ -1753,6 +1753,10 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 		rc = audioreach_audio_if_set_media_format(graph, module, cfg);
 		break;
 	case MODULE_ID_TDM_SOURCE:
+		rc = audioreach_tdm_set_media_format(graph, module, cfg);
+		if (!rc && module->data)
+			rc = audioreach_set_module_config(graph, module, cfg);
+		break;
 	case MODULE_ID_TDM_SINK:
 		rc = audioreach_tdm_set_media_format(graph, module, cfg);
 		break;
