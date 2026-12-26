@@ -24,7 +24,8 @@
  * @multirect_index: index of the rectangle of SSPP
  * @multirect_mode: parallel or time multiplex multirect mode
  * @pending:	whether the current update is still pending
- * @plane_fetch_bw: calculated BW per plane
+ * @plane_fetch_bw: calculated average fetch BW per plane
+ * @plane_peak_bw: calculated peak per-pipe BW for this plane
  * @plane_clk: calculated clk per plane
  * @needs_dirtyfb: whether attached CRTC needs pixel data explicitly flushed
  * @layout:     framebuffer memory layout
@@ -38,6 +39,7 @@ struct dpu_plane_state {
 	bool pending;
 
 	u64 plane_fetch_bw;
+	u64 plane_peak_bw;
 	u64 plane_clk;
 
 	bool needs_dirtyfb;

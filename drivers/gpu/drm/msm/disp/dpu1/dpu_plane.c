@@ -104,21 +104,46 @@ static struct dpu_kms *_dpu_plane_get_kms(struct drm_plane *plane)
 }
 
 /**
- * _dpu_plane_calc_bw - calculate bandwidth required for a plane
+ * _dpu_plane_calc_bw - calculate frame-average fetch bandwidth for a pipe
+ * @fmt: Pointer to source buffer format
+ * @mode: Pointer to drm display mode
+ * @pipe_cfg: Pointer to pipe configuration
+ *
+ * Frame-average BW Equation: src_w * src_h * bpp * fps
+ * Blank lines (including extended VFP in DFPS modes) do not fetch pixels
+ * from memory and therefore do not contribute to average bandwidth.
+ */
+static u64 _dpu_plane_calc_bw(const struct msm_format *fmt,
+			      const struct drm_display_mode *mode,
+			      struct dpu_sw_pipe_cfg *pipe_cfg)
+{
+	u64 src_width, src_height, fps;
+
+	src_width = drm_rect_width(&pipe_cfg->src_rect);
+	src_height = drm_rect_height(&pipe_cfg->src_rect);
+	fps = drm_mode_vrefresh(mode);
+
+	return src_width * src_height * fps * fmt->bpp;
+}
+
+/**
+ * _dpu_plane_calc_peak_bw - calculate instantaneous active-scanout BW for a pipe
  * @catalog: Points to dpu catalog structure
  * @fmt: Pointer to source buffer format
  * @mode: Pointer to drm display mode
  * @pipe_cfg: Pointer to pipe configuration
- * Result: Updates calculated bandwidth in the plane state.
- * BW Equation: src_w * src_h * bpp * fps * (v_total / v_dest)
- * Prefill BW Equation: line src bytes * line_time
+ *
+ * Peak BW Equation: src_w * v_total * fps * bpp * max(1, src_h / dst_h)
+ * Prefill BW Equation: peak_bw * hw_latency_lines / available_blank_lines
+ * Protects active-line burst scanout against FIFO underrun in extended-VFP
+ * DFPS modes where active line rate remains at the base high-refresh rate.
  */
-static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
-	const struct msm_format *fmt,
-	const struct drm_display_mode *mode,
-	struct dpu_sw_pipe_cfg *pipe_cfg)
+static u64 _dpu_plane_calc_peak_bw(const struct dpu_mdss_cfg *catalog,
+				   const struct msm_format *fmt,
+				   const struct drm_display_mode *mode,
+				   struct dpu_sw_pipe_cfg *pipe_cfg)
 {
-	int src_width, src_height, dst_height, fps;
+	u64 src_width, src_height, dst_height, fps;
 	u64 plane_pixel_rate, plane_bit_rate;
 	u64 plane_prefill_bw;
 	u64 plane_bw;
@@ -133,7 +158,7 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
 	vbp = mode->vtotal - mode->vsync_end;
 	vpw = mode->vsync_end - mode->vsync_start;
 	vfp = mode->vsync_start - mode->vdisplay;
-	hw_latency_lines =  catalog->perf->min_prefill_lines;
+	hw_latency_lines = catalog->perf->min_prefill_lines;
 	scale_factor = src_height > dst_height ?
 		mult_frac(src_height, 1, dst_height) : 1;
 
@@ -144,13 +169,12 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
 
 	plane_prefill_bw = plane_bw * hw_latency_lines;
 
-	if ((vbp+vpw) > hw_latency_lines)
-		do_div(plane_prefill_bw, (vbp+vpw));
-	else if ((vbp+vpw+vfp) < hw_latency_lines)
-		do_div(plane_prefill_bw, (vbp+vpw+vfp));
+	if ((vbp + vpw) > hw_latency_lines)
+		do_div(plane_prefill_bw, (vbp + vpw));
+	else if ((vbp + vpw + vfp) < hw_latency_lines)
+		do_div(plane_prefill_bw, (vbp + vpw + vfp));
 	else
 		do_div(plane_prefill_bw, hw_latency_lines);
-
 
 	return max(plane_bw, plane_prefill_bw);
 }
@@ -1572,12 +1596,19 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 		pstate->needs_qos_remap = false;
 
 	pstate->plane_fetch_bw = 0;
+	pstate->plane_peak_bw = 0;
 	pstate->plane_clk = 0;
 	for (i = 0; i < PIPES_PER_PLANE; i++) {
 		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
 			continue;
-		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt,
-							     &crtc->mode, &pstate->pipe_cfg[i]);
+		pstate->plane_fetch_bw += _dpu_plane_calc_bw(fmt, &crtc->mode,
+							     &pstate->pipe_cfg[i]);
+
+		pstate->plane_peak_bw = max(pstate->plane_peak_bw,
+					    _dpu_plane_calc_peak_bw(pdpu->catalog,
+								    fmt,
+								    &crtc->mode,
+								    &pstate->pipe_cfg[i]));
 
 		pstate->plane_clk = max(pstate->plane_clk,
 					_dpu_plane_calc_clk(&crtc->mode,

@@ -78,6 +78,34 @@ static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
 }
 
 /**
+ * _dpu_core_perf_calc_ib() - to calculate peak per-pipe IB per crtc
+ * @perf_cfg: performance configuration
+ * @state: the CRTC state
+ * Return: returns max per-pipe instantaneous BW (in kBps) floored by min_dram_ib.
+ */
+static u32 _dpu_core_perf_calc_ib(const struct dpu_perf_cfg *perf_cfg,
+				  struct drm_crtc_state *state)
+{
+	struct drm_plane *plane;
+	const struct drm_plane_state *plane_state;
+	u64 max_pipe_ib = 0;
+	u32 bw_factor;
+
+	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state)
+		max_pipe_ib = max(max_pipe_ib,
+				  to_dpu_plane_state(plane_state)->plane_peak_bw);
+
+	bw_factor = perf_cfg->bw_inefficiency_factor;
+	if (bw_factor) {
+		max_pipe_ib *= bw_factor;
+		do_div(max_pipe_ib, 100);
+	}
+
+	return max_t(u32, DIV_ROUND_UP_ULL(max_pipe_ib, 1000),
+		     perf_cfg->min_dram_ib);
+}
+
+/**
  * _dpu_core_perf_calc_clk() - to calculate clock per crtc
  * @perf_cfg: performance configuration
  * @crtc: pointer to a crtc
@@ -127,7 +155,7 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
 	}
 
 	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, state);
-	perf->max_per_pipe_ib = perf_cfg->min_dram_ib;
+	perf->max_per_pipe_ib = _dpu_core_perf_calc_ib(perf_cfg, state);
 	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, crtc, state);
 	DRM_DEBUG_ATOMIC(
 		"crtc=%d clk_rate=%llu core_ib=%u core_ab=%u\n",
