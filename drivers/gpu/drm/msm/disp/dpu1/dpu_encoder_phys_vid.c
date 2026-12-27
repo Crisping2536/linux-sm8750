@@ -254,6 +254,26 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 }
 
+static void dpu_encoder_phys_vid_adjust_mode(struct dpu_encoder_phys *phys_enc,
+					     struct drm_display_mode *mode,
+					     u32 fmt_fourcc)
+{
+	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
+		mode->hdisplay >>= 1;
+		mode->htotal >>= 1;
+		mode->hsync_start >>= 1;
+		mode->hsync_end >>= 1;
+		mode->hskew >>= 1;
+
+		DPU_DEBUG_VIDENC(phys_enc,
+				 "split_role %d, halve horizontal %d %d %d %d %d\n",
+				 phys_enc->split_role,
+				 mode->hdisplay, mode->htotal,
+				 mode->hsync_start, mode->hsync_end,
+				 mode->hskew);
+	}
+}
+
 static void dpu_encoder_phys_vid_setup_timing_engine(
 		struct dpu_encoder_phys *phys_enc)
 {
@@ -280,21 +300,7 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	drm_mode_debug_printmodeline(&mode);
 
 	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
-
-	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
-		mode.hdisplay >>= 1;
-		mode.htotal >>= 1;
-		mode.hsync_start >>= 1;
-		mode.hsync_end >>= 1;
-		mode.hskew >>= 1;
-
-		DPU_DEBUG_VIDENC(phys_enc,
-			"split_role %d, halve horizontal %d %d %d %d %d\n",
-			phys_enc->split_role,
-			mode.hdisplay, mode.htotal,
-			mode.hsync_start, mode.hsync_end,
-			mode.hskew);
-	}
+	dpu_encoder_phys_vid_adjust_mode(phys_enc, &mode, fmt_fourcc);
 
 	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
 
@@ -752,11 +758,43 @@ static int dpu_encoder_phys_vid_get_frame_count(
 	return s.frame_count;
 }
 
+static void dpu_encoder_phys_vid_seamless_vfp_update(struct dpu_encoder_phys *phys_enc,
+						     const struct drm_display_mode *mode)
+{
+	struct drm_display_mode adj_mode;
+	struct dpu_hw_intf_timing_params timing_params = { 0 };
+	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+	u32 fmt_fourcc;
+	unsigned long lock_flags;
+
+	drm_mode_init(&adj_mode, mode);
+	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
+	dpu_encoder_phys_vid_adjust_mode(phys_enc, &adj_mode, fmt_fourcc);
+
+	drm_mode_to_intf_timing_params(phys_enc, &adj_mode, &timing_params);
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	drm_mode_copy(&phys_enc->cached_mode, mode);
+	phys_enc->hw_intf->ops.update_vfp_timing(phys_enc->hw_intf, &timing_params);
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+
+	programmable_fetch_config(phys_enc, &timing_params);
+
+	if (dpu_encoder_phys_vid_needs_single_flush(phys_enc) &&
+	    !dpu_encoder_phys_vid_is_master(phys_enc))
+		return;
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+}
+
 static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 {
 	ops->is_master = dpu_encoder_phys_vid_is_master;
 	ops->atomic_mode_set = dpu_encoder_phys_vid_atomic_mode_set;
 	ops->enable = dpu_encoder_phys_vid_enable;
+	ops->seamless_vfp_update = dpu_encoder_phys_vid_seamless_vfp_update;
 	ops->disable = dpu_encoder_phys_vid_disable;
 	ops->control_vblank_irq = dpu_encoder_phys_vid_control_vblank_irq;
 	ops->wait_for_commit_done = dpu_encoder_phys_vid_wait_for_commit_done;

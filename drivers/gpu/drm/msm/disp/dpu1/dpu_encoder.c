@@ -753,6 +753,84 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
 	return false;
 }
 
+bool dpu_encoder_supports_seamless_vfp(struct drm_encoder *drm_enc,
+				       const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc;
+	struct msm_drm_private *priv;
+	unsigned int i;
+	int index;
+
+	if (!drm_enc || !mode)
+		return false;
+
+	dpu_enc = to_dpu_encoder_virt(drm_enc);
+	if (dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    dpu_enc->disp_info.is_cmd_mode || !dpu_enc->num_phys_encs)
+		return false;
+
+	if (!dpu_enc->cur_master ||
+	    dpu_enc->cur_master->enable_state != DPU_ENC_ENABLED)
+		return false;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (!phys || !phys->ops.seamless_vfp_update ||
+		    !phys->hw_intf || !phys->hw_intf->ops.update_vfp_timing ||
+		    !phys->hw_intf->ops.setup_prg_fetch ||
+		    !phys->hw_ctl || !phys->hw_ctl->ops.update_pending_flush_intf)
+			return false;
+	}
+
+	priv = drm_enc->dev->dev_private;
+	index = dpu_enc->disp_info.h_tile_instance[0];
+	if (index < 0 || index >= ARRAY_SIZE(priv->kms->dsi) ||
+	    !priv->kms->dsi[index])
+		return false;
+
+	return msm_dsi_supports_seamless_vfp(priv->kms->dsi[index], mode);
+}
+
+int dpu_encoder_seamless_vfp_update(struct drm_encoder *drm_enc,
+				    const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	int index = dpu_enc->disp_info.h_tile_instance[0];
+	unsigned int i;
+	int ret;
+
+	if (index < 0 || index >= ARRAY_SIZE(priv->kms->dsi) ||
+	    !priv->kms->dsi[index])
+		return -ENODEV;
+
+	ret = msm_dsi_seamless_vfp_update(priv->kms->dsi[index], mode);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		phys->ops.seamless_vfp_update(phys, mode);
+	}
+
+	return 0;
+}
+
+void dpu_encoder_seamless_vfp_done(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	int index = dpu_enc->disp_info.h_tile_instance[0];
+
+	if (index < 0 || index >= ARRAY_SIZE(priv->kms->dsi) ||
+	    !priv->kms->dsi[index])
+		return;
+
+	msm_dsi_seamless_vfp_done(priv->kms->dsi[index]);
+}
+
 static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,
 			struct msm_display_info *disp_info)
 {

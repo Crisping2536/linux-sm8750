@@ -754,8 +754,17 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
  */
 void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 {
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct drm_encoder *encoder;
+
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
 	dpu_core_perf_crtc_update(crtc, 0);
+	if (dpu_crtc->seamless_vfp_armed) {
+		drm_for_each_encoder_mask(encoder, crtc->dev,
+					  crtc->state->encoder_mask)
+			dpu_encoder_seamless_vfp_done(encoder);
+		dpu_crtc->seamless_vfp_armed = false;
+	}
 	_dpu_crtc_complete_flip(crtc);
 }
 
@@ -1160,6 +1169,18 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 				crtc->state->encoder_mask)
 			dpu_encoder_prepare_for_kickoff(encoder);
 
+		if (cstate->seamless_vfp) {
+			bool armed = false;
+
+			drm_for_each_encoder_mask(encoder, crtc->dev,
+						  crtc->state->encoder_mask) {
+				if (!dpu_encoder_seamless_vfp_update(encoder,
+								     &crtc->state->adjusted_mode))
+					armed = true;
+			}
+			dpu_crtc->seamless_vfp_armed = armed;
+		}
+
 		dpu_vbif_clear_errors(dpu_kms);
 
 		drm_for_each_encoder_mask(encoder, crtc->dev,
@@ -1209,6 +1230,8 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 		DPU_ERROR("failed to allocate state\n");
 		return NULL;
 	}
+
+	cstate->seamless_vfp = false;
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
@@ -1567,9 +1590,63 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	return 0;
 }
 
+/*
+ * Called from dpu_crtc_atomic_check() after drm_atomic_helper_check_modeset()
+ * has computed adjusted_mode and added affected planes, before
+ * dpu_crtc_assign_resources() avoids unnecessary resource reallocation and
+ * before drm_atomic_check_only() enforces state->allow_modeset.
+ */
+static void dpu_crtc_check_seamless_vfp(struct drm_crtc_state *old_crtc_state,
+					struct drm_crtc_state *new_crtc_state)
+{
+	struct drm_crtc *crtc = new_crtc_state->crtc;
+	struct drm_encoder *drm_enc;
+
+	if (!old_crtc_state->enable || !new_crtc_state->enable ||
+	    !old_crtc_state->active || !new_crtc_state->active)
+		return;
+
+	if (!new_crtc_state->mode_changed ||
+	    new_crtc_state->async_flip ||
+	    new_crtc_state->connectors_changed ||
+	    new_crtc_state->color_mgmt_changed)
+		return;
+
+	if (!new_crtc_state->encoder_mask ||
+	    old_crtc_state->encoder_mask != new_crtc_state->encoder_mask ||
+	    old_crtc_state->connector_mask != new_crtc_state->connector_mask)
+		return;
+
+	if (drm_crtc_in_clone_mode(old_crtc_state) ||
+	    drm_crtc_in_clone_mode(new_crtc_state))
+		return;
+
+	if (!drm_mode_match(&old_crtc_state->adjusted_mode,
+			    &new_crtc_state->adjusted_mode,
+			    DRM_MODE_MATCH_TIMINGS_VRR |
+			    DRM_MODE_MATCH_CLOCK |
+			    DRM_MODE_MATCH_FLAGS |
+			    DRM_MODE_MATCH_3D_FLAGS |
+			    DRM_MODE_MATCH_ASPECT_RATIO) ||
+	    old_crtc_state->adjusted_mode.vtotal ==
+	    new_crtc_state->adjusted_mode.vtotal)
+		return;
+
+	drm_for_each_encoder_mask(drm_enc, crtc->dev, new_crtc_state->encoder_mask) {
+		if (!dpu_encoder_supports_seamless_vfp(drm_enc,
+						       &new_crtc_state->adjusted_mode))
+			return;
+	}
+
+	to_dpu_crtc_state(new_crtc_state)->seamless_vfp = true;
+	new_crtc_state->mode_changed = false;
+}
+
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
+	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state,
+									      crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
 									  crtc);
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
@@ -1590,6 +1667,8 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	    !dpu_lutdma_ready(kms->lutdma))
 		return -EIO;
 
+
+	dpu_crtc_check_seamless_vfp(old_crtc_state, crtc_state);
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
