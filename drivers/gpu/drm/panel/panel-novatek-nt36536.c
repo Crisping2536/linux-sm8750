@@ -834,7 +834,8 @@ static const struct panel_desc csot_xn242_desc = {
 	.lanes = 4,
 	.format = MIPI_DSI_FMT_RGB888,
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_LPM |
-		      MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT,
+		      MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT |
+		      MIPI_DSI_MODE_VIDEO_SEAMLESS_VFP,
 	.dsc_cfg = &csot_xn242_dsc_cfg,
 	.modes = csot_xn242_modes,
 	.num_modes = ARRAY_SIZE(csot_xn242_modes),
