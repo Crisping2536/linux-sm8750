@@ -2687,6 +2687,84 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 	return 0;
 }
 
+bool msm_dsi_host_supports_seamless_vfp(struct mipi_dsi_host *host,
+					const struct drm_display_mode *mode)
+{
+	struct msm_dsi_host *msm_host;
+	bool supported;
+
+	if (!host || !mode || !mode->vtotal)
+		return false;
+
+	msm_host = to_msm_dsi_host(host);
+	mutex_lock(&msm_host->dev_mutex);
+	supported = msm_host->cfg_hnd &&
+		    msm_dsi_host_version_geq(msm_host, MSM_DSI_VER_MAJOR_6G,
+					     MSM_DSI_6G_VER_MINOR_V2_2_1) &&
+		    (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
+		    (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO_SEAMLESS_VFP) &&
+		    msm_host->power_on && msm_host->enabled;
+	mutex_unlock(&msm_host->dev_mutex);
+
+	return supported;
+}
+
+int msm_dsi_host_seamless_vfp_update(struct mipi_dsi_host *host,
+				     const struct drm_display_mode *mode)
+{
+	struct msm_dsi_host *msm_host;
+	u32 total;
+
+	if (!host || !mode || !mode->vtotal)
+		return -EINVAL;
+
+	msm_host = to_msm_dsi_host(host);
+	mutex_lock(&msm_host->dev_mutex);
+	if (!msm_host->power_on || !msm_host->enabled) {
+		mutex_unlock(&msm_host->dev_mutex);
+		return -ENODEV;
+	}
+
+	if (msm_host->mode)
+		drm_mode_copy(msm_host->mode, mode);
+
+	/*
+	 * Read active REG_DSI_TOTAL before enabling TIMING_DB_MODE so the
+	 * DSC-adjusted H_TOTAL is preserved from the active register bank.
+	 */
+	total = dsi_read(msm_host, REG_DSI_TOTAL) & DSI_TOTAL_H_TOTAL__MASK;
+	total |= DSI_TOTAL_V_TOTAL(mode->vtotal - 1);
+
+	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, DSI_TIMING_DB_MODE_EN);
+	dsi_write(msm_host, REG_DSI_TOTAL, total);
+	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, DSI_TIMING_FLUSH_FLUSH);
+	mutex_unlock(&msm_host->dev_mutex);
+
+	return 0;
+}
+
+void msm_dsi_host_seamless_vfp_done(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host;
+
+	if (!host)
+		return;
+
+	msm_host = to_msm_dsi_host(host);
+	mutex_lock(&msm_host->dev_mutex);
+	if (!msm_host->power_on) {
+		mutex_unlock(&msm_host->dev_mutex);
+		return;
+	}
+
+	/*
+	 * Clear TIMING_DB_MODE after the VSYNC flush completes so subsequent
+	 * full-modeset timing writes take effect immediately.
+	 */
+	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 0);
+	mutex_unlock(&msm_host->dev_mutex);
+}
+
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode)
 {

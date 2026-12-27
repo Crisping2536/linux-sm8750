@@ -55,6 +55,11 @@ bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len);
 int msm_dsi_manager_register(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_tpg_enable(void);
+bool msm_dsi_manager_supports_seamless_vfp(int id,
+					   const struct drm_display_mode *mode);
+int msm_dsi_manager_seamless_vfp_update(int id,
+					const struct drm_display_mode *mode);
+void msm_dsi_manager_seamless_vfp_done(int id);
 
 /* dsi host */
 struct msm_dsi_host;
@@ -77,6 +82,11 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 			bool is_bonded_dsi, struct msm_dsi_phy *phy);
 int msm_dsi_host_power_off(struct mipi_dsi_host *host);
 int msm_dsi_host_reset_after_phy_sync(struct mipi_dsi_host *host);
+bool msm_dsi_host_supports_seamless_vfp(struct mipi_dsi_host *host,
+					const struct drm_display_mode *mode);
+int msm_dsi_host_seamless_vfp_update(struct mipi_dsi_host *host,
+				     const struct drm_display_mode *mode);
+void msm_dsi_host_seamless_vfp_done(struct mipi_dsi_host *host);
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode);
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,

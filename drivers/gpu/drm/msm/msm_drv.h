@@ -303,6 +303,11 @@ bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi);
 bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi);
 struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
 const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
+bool msm_dsi_supports_seamless_vfp(struct msm_dsi *msm_dsi,
+				   const struct drm_display_mode *mode);
+int msm_dsi_seamless_vfp_update(struct msm_dsi *msm_dsi,
+				const struct drm_display_mode *mode);
+void msm_dsi_seamless_vfp_done(struct msm_dsi *msm_dsi);
 #else
 static inline void __init msm_dsi_register(void)
 {
@@ -344,6 +349,22 @@ static inline struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_
 static inline const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
 {
 	return NULL;
+}
+
+static inline bool msm_dsi_supports_seamless_vfp(struct msm_dsi *msm_dsi,
+						 const struct drm_display_mode *mode)
+{
+	return false;
+}
+
+static inline int msm_dsi_seamless_vfp_update(struct msm_dsi *msm_dsi,
+					      const struct drm_display_mode *mode)
+{
+	return -ENODEV;
+}
+
+static inline void msm_dsi_seamless_vfp_done(struct msm_dsi *msm_dsi)
+{
 }
 #endif
 

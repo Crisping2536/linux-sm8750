@@ -227,6 +227,27 @@ void __exit msm_dsi_unregister(void)
 	platform_driver_unregister(&dsi_driver);
 }
 
+bool msm_dsi_supports_seamless_vfp(struct msm_dsi *msm_dsi,
+				   const struct drm_display_mode *mode)
+{
+	return msm_dsi && msm_dsi_manager_supports_seamless_vfp(msm_dsi->id, mode);
+}
+
+int msm_dsi_seamless_vfp_update(struct msm_dsi *msm_dsi,
+				const struct drm_display_mode *mode)
+{
+	if (!msm_dsi)
+		return -ENODEV;
+
+	return msm_dsi_manager_seamless_vfp_update(msm_dsi->id, mode);
+}
+
+void msm_dsi_seamless_vfp_done(struct msm_dsi *msm_dsi)
+{
+	if (msm_dsi)
+		msm_dsi_manager_seamless_vfp_done(msm_dsi->id);
+}
+
 int msm_dsi_modeset_init(struct msm_dsi *msm_dsi, struct drm_device *dev,
 			 struct drm_encoder *encoder)
 {

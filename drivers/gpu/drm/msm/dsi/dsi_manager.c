@@ -3,6 +3,7 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
+#include <drm/drm_panel.h>
 #include "drm/drm_bridge_connector.h"
 
 #include "msm_kms.h"
@@ -353,6 +354,80 @@ void msm_dsi_manager_tpg_enable(void)
 		if (IS_BONDED_DSI() && s_dsi)
 			msm_dsi_host_test_pattern_en(s_dsi->host);
 	}
+}
+
+bool msm_dsi_manager_supports_seamless_vfp(int id,
+					   const struct drm_display_mode *mode)
+{
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(id);
+
+	/*
+	 * Require a direct terminal panel bridge so no intermediate bridge
+	 * with mode-dependent .atomic_pre_enable/.atomic_enable/.mode_set
+	 * programming is bypassed.
+	 */
+	if (!msm_dsi || !msm_dsi->next_bridge ||
+	    !drm_bridge_is_panel(msm_dsi->next_bridge) ||
+	    !msm_dsi_host_supports_seamless_vfp(msm_dsi->host, mode))
+		return false;
+
+	/*
+	 * Bonded secondary links typically share the primary panel without a
+	 * separate next_bridge; reject only if a non-panel bridge is attached.
+	 */
+	if (IS_BONDED_DSI()) {
+		if (!other_dsi ||
+		    (other_dsi->next_bridge &&
+		     !drm_bridge_is_panel(other_dsi->next_bridge)) ||
+		    !msm_dsi_host_supports_seamless_vfp(other_dsi->host, mode))
+			return false;
+	}
+
+	return true;
+}
+
+int msm_dsi_manager_seamless_vfp_update(int id,
+					const struct drm_display_mode *mode)
+{
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(id);
+	int ret;
+
+	if (!msm_dsi)
+		return -ENODEV;
+
+	ret = msm_dsi_host_seamless_vfp_update(msm_dsi->host, mode);
+	if (ret)
+		return ret;
+
+	if (IS_BONDED_DSI()) {
+		if (!other_dsi) {
+			msm_dsi_host_seamless_vfp_done(msm_dsi->host);
+			return -ENODEV;
+		}
+
+		ret = msm_dsi_host_seamless_vfp_update(other_dsi->host, mode);
+		if (ret) {
+			msm_dsi_host_seamless_vfp_done(msm_dsi->host);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+void msm_dsi_manager_seamless_vfp_done(int id)
+{
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(id);
+
+	if (!msm_dsi)
+		return;
+
+	msm_dsi_host_seamless_vfp_done(msm_dsi->host);
+	if (IS_BONDED_DSI() && other_dsi)
+		msm_dsi_host_seamless_vfp_done(other_dsi->host);
 }
 
 static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
