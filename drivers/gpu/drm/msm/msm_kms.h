@@ -67,6 +67,7 @@ struct msm_kms_funcs {
 	 * Verify if the commit requires a full modeset on one of CRTCs.
 	 */
 	int (*check_mode_changed)(struct msm_kms *kms, struct drm_atomic_commit *state);
+	void (*check_seamless_vfp)(struct msm_kms *kms, struct drm_atomic_commit *state);
 
 	/**
 	 * Prepare for atomic commit.  This is called after any previous

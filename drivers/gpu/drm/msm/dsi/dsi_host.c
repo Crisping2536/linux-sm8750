@@ -86,6 +86,14 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 	}
 }
 
+/*
+ * Video-mode timing double-buffer registers on DSI 6G v2.2+.
+ * Offsets are pre-shifted by DSI_6G_REG_SHIFT (4 bytes) to match ctrl_base:
+ * hardware offsets are 0x1e4 (TIMING_FLUSH) and 0x1e8 (TIMING_DB_MODE).
+ */
+#define REG_DSI_TIMING_FLUSH			0x000001e0
+#define REG_DSI_TIMING_DB_MODE			0x000001e4
+
 #define DSI_ERR_STATE_ACK			0x0000
 #define DSI_ERR_STATE_TIMEOUT			0x0001
 #define DSI_ERR_STATE_DLN0_PHY			0x0002
@@ -2685,6 +2693,53 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 	}
 
 	return 0;
+}
+
+bool msm_dsi_host_supports_seamless_vfp(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	if (!msm_host || !msm_host->cfg_hnd)
+		return false;
+
+	return msm_host->cfg_hnd->major == MSM_DSI_VER_MAJOR_6G &&
+	       msm_host->cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V2_2_1 &&
+	       (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
+	       msm_host->power_on && msm_host->enabled;
+}
+
+void msm_dsi_host_seamless_vfp_update(struct mipi_dsi_host *host,
+				      const struct drm_display_mode *mode)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	u32 total;
+
+	if (!msm_host || !mode)
+		return;
+
+	if (msm_host->mode)
+		drm_mode_copy(msm_host->mode, mode);
+
+	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 1);
+	wmb(); /* latch timing DB enable before writing V_TOTAL */
+
+	total = dsi_read(msm_host, REG_DSI_TOTAL) & 0xffff;
+	total |= DSI_TOTAL_V_TOTAL(mode->vtotal - 1);
+	dsi_write(msm_host, REG_DSI_TOTAL, total);
+
+	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
+	wmb(); /* flush DSI timing update before DPU CTL flush */
+}
+
+void msm_dsi_host_seamless_vfp_done(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	if (!msm_host)
+		return;
+
+	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 0);
+	wmb(); /* ensure timing DB mode disable completes */
 }
 
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,

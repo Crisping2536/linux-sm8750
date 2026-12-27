@@ -272,6 +272,20 @@ static void dpu_hw_intf_setup_timing_engine(struct dpu_hw_intf *intf,
 	}
 }
 
+static void dpu_hw_intf_update_vfp_timing(struct dpu_hw_intf *intf,
+					  const struct dpu_hw_intf_timing_params *p)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+	u32 hsync_period, vsync_period;
+
+	hsync_period = p->hsync_pulse_width + p->h_back_porch + p->width +
+		       p->h_front_porch;
+	vsync_period = p->vsync_pulse_width + p->v_back_porch + p->height +
+		       p->v_front_porch;
+
+	DPU_REG_WRITE(c, INTF_VSYNC_PERIOD_F0, vsync_period * hsync_period);
+}
+
 static void dpu_hw_intf_enable_timing_engine(
 		struct dpu_hw_intf *intf,
 		u8 enable)
@@ -637,6 +651,7 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 	c->mdss_ver = mdss_rev;
 
 	c->ops.setup_timing_gen = dpu_hw_intf_setup_timing_engine;
+	c->ops.update_vfp_timing = dpu_hw_intf_update_vfp_timing;
 	c->ops.setup_prg_fetch  = dpu_hw_intf_setup_prg_fetch;
 	c->ops.get_status = dpu_hw_intf_get_status;
 	c->ops.enable_timing = dpu_hw_intf_enable_timing_engine;

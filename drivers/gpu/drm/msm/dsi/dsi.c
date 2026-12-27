@@ -24,6 +24,24 @@ bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
 	return msm_dsi_host_is_wide_bus_enabled(msm_dsi->host);
 }
 
+bool msm_dsi_supports_seamless_vfp(struct msm_dsi *msm_dsi)
+{
+	return msm_dsi && msm_dsi_manager_supports_seamless_vfp(msm_dsi->id);
+}
+
+void msm_dsi_seamless_vfp_update(struct msm_dsi *msm_dsi,
+				 const struct drm_display_mode *mode)
+{
+	if (msm_dsi)
+		msm_dsi_manager_seamless_vfp_update(msm_dsi->id, mode);
+}
+
+void msm_dsi_seamless_vfp_done(struct msm_dsi *msm_dsi)
+{
+	if (msm_dsi)
+		msm_dsi_manager_seamless_vfp_done(msm_dsi->id);
+}
+
 static int dsi_get_phy(struct msm_dsi *msm_dsi)
 {
 	struct platform_device *pdev = msm_dsi->pdev;

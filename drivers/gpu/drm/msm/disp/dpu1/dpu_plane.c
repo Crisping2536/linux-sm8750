@@ -1557,6 +1557,39 @@ static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
 		_dpu_plane_set_qos_remap(plane, pipe);
 }
 
+void dpu_plane_update_bw_clk(struct drm_plane *plane,
+			     struct dpu_plane_state *pstate,
+			     const struct drm_display_mode *mode)
+{
+	struct dpu_plane *pdpu = to_dpu_plane(plane);
+	const struct msm_format *fmt;
+	int i;
+
+	if (!pstate->base.fb)
+		return;
+
+	fmt = msm_framebuffer_format(pstate->base.fb);
+	pstate->plane_fetch_bw = 0;
+	pstate->plane_peak_bw = 0;
+	pstate->plane_clk = 0;
+	for (i = 0; i < PIPES_PER_PLANE; i++) {
+		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+			continue;
+		pstate->plane_fetch_bw += _dpu_plane_calc_bw(fmt, mode,
+							     &pstate->pipe_cfg[i]);
+
+		pstate->plane_peak_bw = max(pstate->plane_peak_bw,
+					    _dpu_plane_calc_peak_bw(pdpu->catalog,
+								    fmt,
+								    mode,
+								    &pstate->pipe_cfg[i]));
+
+		pstate->plane_clk = max(pstate->plane_clk,
+					_dpu_plane_calc_clk(mode,
+							    &pstate->pipe_cfg[i]));
+	}
+}
+
 static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 					 struct drm_plane_state *new_state)
 {
@@ -1595,25 +1628,7 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 	if (pstate->needs_qos_remap)
 		pstate->needs_qos_remap = false;
 
-	pstate->plane_fetch_bw = 0;
-	pstate->plane_peak_bw = 0;
-	pstate->plane_clk = 0;
-	for (i = 0; i < PIPES_PER_PLANE; i++) {
-		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
-			continue;
-		pstate->plane_fetch_bw += _dpu_plane_calc_bw(fmt, &crtc->mode,
-							     &pstate->pipe_cfg[i]);
-
-		pstate->plane_peak_bw = max(pstate->plane_peak_bw,
-					    _dpu_plane_calc_peak_bw(pdpu->catalog,
-								    fmt,
-								    &crtc->mode,
-								    &pstate->pipe_cfg[i]));
-
-		pstate->plane_clk = max(pstate->plane_clk,
-					_dpu_plane_calc_clk(&crtc->mode,
-							    &pstate->pipe_cfg[i]));
-	}
+	dpu_plane_update_bw_clk(plane, pstate, &crtc->mode);
 }
 
 static void _dpu_plane_atomic_disable(struct drm_plane *plane)

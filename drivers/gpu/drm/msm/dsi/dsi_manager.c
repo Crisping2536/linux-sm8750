@@ -355,6 +355,49 @@ void msm_dsi_manager_tpg_enable(void)
 	}
 }
 
+bool msm_dsi_manager_supports_seamless_vfp(int id)
+{
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(id);
+
+	if (!msm_dsi || !msm_dsi_host_supports_seamless_vfp(msm_dsi->host))
+		return false;
+
+	if (IS_BONDED_DSI()) {
+		if (!other_dsi || !msm_dsi_host_supports_seamless_vfp(other_dsi->host))
+			return false;
+	}
+
+	return true;
+}
+
+void msm_dsi_manager_seamless_vfp_update(int id,
+					 const struct drm_display_mode *mode)
+{
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(id);
+
+	if (!msm_dsi)
+		return;
+
+	msm_dsi_host_seamless_vfp_update(msm_dsi->host, mode);
+	if (IS_BONDED_DSI() && other_dsi)
+		msm_dsi_host_seamless_vfp_update(other_dsi->host, mode);
+}
+
+void msm_dsi_manager_seamless_vfp_done(int id)
+{
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+	struct msm_dsi *other_dsi = dsi_mgr_get_other_dsi(id);
+
+	if (!msm_dsi)
+		return;
+
+	msm_dsi_host_seamless_vfp_done(msm_dsi->host);
+	if (IS_BONDED_DSI() && other_dsi)
+		msm_dsi_host_seamless_vfp_done(other_dsi->host);
+}
+
 static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 					struct drm_atomic_commit *commit)
 {
