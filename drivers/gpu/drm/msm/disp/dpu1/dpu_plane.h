@@ -61,6 +61,9 @@ int dpu_plane_color_fill(struct drm_plane *plane,
 u64 dpu_plane_calc_bw(const struct drm_plane_state *plane_state,
 		      const struct drm_display_mode *mode);
 
+u64 dpu_plane_calc_ib(const struct drm_plane_state *plane_state,
+		      const struct drm_display_mode *mode);
+
 u64 dpu_plane_calc_clk(const struct drm_plane_state *plane_state,
 		       const struct drm_display_mode *mode);
 
