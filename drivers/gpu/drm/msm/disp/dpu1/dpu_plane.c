@@ -137,7 +137,7 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
 	scale_factor = src_height > dst_height ?
 		mult_frac(src_height, 1, dst_height) : 1;
 
-	plane_pixel_rate = src_width * mode->vtotal * fps;
+	plane_pixel_rate = (u64)src_width * mode->vtotal * fps;
 	plane_bit_rate = plane_pixel_rate * fmt->bpp;
 
 	plane_bw = plane_bit_rate * scale_factor;
@@ -173,8 +173,7 @@ static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
 	dst_height = drm_rect_height(&pipe_cfg->dst_rect);
 	fps = drm_mode_vrefresh(mode);
 
-	plane_clk =
-		dst_width * mode->vtotal * fps;
+	plane_clk = (u64)dst_width * mode->vtotal * fps;
 
 	if (src_height > dst_height) {
 		plane_clk *= src_height;
