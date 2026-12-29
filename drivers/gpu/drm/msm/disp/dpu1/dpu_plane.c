@@ -1288,8 +1288,26 @@ static int dpu_plane_atomic_check(struct drm_plane *plane,
 	if (ret)
 		return ret;
 
-	if (!plane_state->visible)
+	if (!plane_state->visible) {
+		/*
+		 * In virtual-plane mode, SSPPs are dynamically reassigned on
+		 * every commit. Clear stale pipe SSPP pointers on invisible
+		 * planes so _dpu_plane_atomic_disable() cannot clobber the
+		 * SSPP_MULTIRECT_OPMODE register of an SSPP that was just
+		 * reassigned to another visible plane in the same commit.
+		 */
+		if (dpu_use_virtual_planes) {
+			struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
+			int i;
+
+			for (i = 0; i < PIPES_PER_PLANE; i++) {
+				pstate->pipe[i].sspp = NULL;
+				pstate->pipe[i].multirect_index = DPU_SSPP_RECT_SOLO;
+				pstate->pipe[i].multirect_mode = DPU_SSPP_MULTIRECT_NONE;
+			}
+		}
 		return 0;
+	}
 
 	/*
 	 * Force resource reallocation if the format of FB or src/dst have
