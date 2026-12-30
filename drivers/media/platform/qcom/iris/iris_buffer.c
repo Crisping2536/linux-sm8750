@@ -913,6 +913,21 @@ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
 		inst->last_buffer_dequeued = true;
 	}
 
+	/*
+	 * Count decoder CAPTURE completions before the V4L2_BUF_FLAG_ERROR
+	 * handling so HFI_GEN2_PICTURE_NOSHOW passes (which set
+	 * V4L2_BUF_FLAG_ERROR in iris_hfi_gen2_get_driver_buffer_flags()
+	 * but still execute a full VPP decode pass) are reflected in the
+	 * effective frame rate, while excluding streamoff deferred flushes
+	 * and empty LAST drain buffers.
+	 */
+	if (inst->domain == DECODER && V4L2_TYPE_IS_CAPTURE(type) &&
+	    !(buf->attr & BUF_ATTR_DEFERRED) &&
+	    !((vbuf->flags & V4L2_BUF_FLAG_LAST) && !buf->data_size))
+		iris_update_fps_window(inst, &inst->cap_last_buf_ns,
+				       &inst->cap_frame_counter,
+				       &inst->cap_frame_rate);
+
 	if (V4L2_TYPE_IS_CAPTURE(type)) {
 		vbuf->sequence = inst->sequence_cap++;
 		iris_get_ts_metadata(inst, buf->timestamp, vbuf);
