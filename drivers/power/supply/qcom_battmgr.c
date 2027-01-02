@@ -2631,7 +2631,7 @@ read_source:
 		 * would break working fixed power; on idle 5 V the PPS
 		 * engine handles recoverable errors with its own holdoff.
 		 */
-		if (battmgr->pd_state == PD_WAIT)
+		if (battmgr->pd_state == PD_WAIT || battmgr->pd_state == PD_FAILED)
 			goto fixed_contract;
 		if (battmgr->pd_state == PD_ACTIVE &&
 		    (!(status.ready & ERHAI_PPS) ||
