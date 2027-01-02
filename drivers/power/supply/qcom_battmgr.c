@@ -1723,11 +1723,14 @@ static int qcom_battmgr_pd_fcc(struct qcom_battmgr *b)
 	return qcom_battmgr_set_property(b, BATTMGR_BAT_PROPERTY_SET, BATT_CHG_CTRL_LIM, want);
 }
 
-/* Restore the host's previous ICL only after asking the firmware for 5 V. */
+/*
+ * Restore the host's previous ICL after asking the firmware for 5 V, or lift
+ * the 500 mA transition clamp to a bounded fallback if VBUS stays high.
+ */
 static int qcom_battmgr_pd_stop(struct qcom_battmgr *battmgr, bool offline,
 			      const char *reason)
 {
-	u32 vbus;
+	u32 vbus = 0, fallback_ua;
 	int ret, err, fcc_err = 0;
 
 	if (battmgr->pd_restore_fcc) {
@@ -1763,6 +1766,21 @@ static int qcom_battmgr_pd_stop(struct qcom_battmgr *battmgr, bool offline,
 						USB_INPUT_CURR_LIMIT, battmgr->pd_saved_limit_ua);
 		if (!err || offline)
 			battmgr->pd_restore = false;
+	} else if (ret == -EAGAIN && vbus >= PD_VBUS_RISEN_UV &&
+		   vbus < PD_VBUS_MAX_UV && !READ_ONCE(battmgr->otg_request) &&
+		   battmgr->pd_saved_limit_ua && battmgr->pd_input_limit_ua) {
+		/*
+		 * VBUS stayed at high voltage instead of dropping to 5 V.
+		 * Lift the 500 mA transition clamp to the lesser of the pre-9 V
+		 * and 9 V limits so VSYS does not starve while staying within
+		 * both contracts if firmware drops to 5 V asynchronously.
+		 */
+		fallback_ua = min(battmgr->pd_saved_limit_ua, battmgr->pd_input_limit_ua);
+		err = qcom_battmgr_set_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+						USB_INPUT_CURR_LIMIT, fallback_ua);
+		if (err)
+			dev_warn(battmgr->dev, "PD: restore fallback ICL %u mA failed: %d\n",
+				 fallback_ua / 1000, err);
 	}
 	err = fcc_err ?: ret ?: err;
 	battmgr->pd_state = battmgr->pd_restore || battmgr->pd_restore_fcc ? PD_FAILED : PD_IDLE;
