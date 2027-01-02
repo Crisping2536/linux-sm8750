@@ -626,6 +626,8 @@ struct qcom_battmgr {
 	u32 pd_saved_fcc_ua;
 	bool pd_restore_fcc;
 	u32 pd_saved_limit_ua;
+	unsigned int pd_restore_failures;
+	unsigned long pd_restore_retry;
 };
 
 static int __qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data,
@@ -1744,8 +1746,13 @@ static int qcom_battmgr_pd_stop(struct qcom_battmgr *battmgr, bool offline,
 		if (!ret)
 			battmgr->pd_restore_fcc = false;
 	}
-	if (!battmgr->pd_restore)
+	if (!battmgr->pd_restore) {
+		if (!battmgr->pd_restore_fcc) {
+			battmgr->pd_restore_failures = 0;
+			battmgr->pd_restore_retry = 0;
+		}
 		return fcc_err;
+	}
 
 	battmgr->fixed_exit = reason;
 	err = qcom_battmgr_set_property(battmgr, BATTMGR_USB_PROPERTY_SET,
@@ -1784,6 +1791,10 @@ static int qcom_battmgr_pd_stop(struct qcom_battmgr *battmgr, bool offline,
 	}
 	err = fcc_err ?: ret ?: err;
 	battmgr->pd_state = battmgr->pd_restore || battmgr->pd_restore_fcc ? PD_FAILED : PD_IDLE;
+	if (battmgr->pd_state == PD_IDLE) {
+		battmgr->pd_restore_failures = 0;
+		battmgr->pd_restore_retry = 0;
+	}
 	battmgr->pd_logged = false;
 	if (err)
 		dev_warn(battmgr->dev, "PD: restore 5 V (%s) failed: %d\n", reason, err);
@@ -2270,13 +2281,35 @@ static bool qcom_battmgr_keep_serial_tail(struct qcom_battmgr *b)
 	return uv >= 2500000;
 }
 
+static bool qcom_battmgr_pd_restore_wait(struct qcom_battmgr *battmgr)
+{
+	u32 vbus;
+	int ret;
+
+	if ((!battmgr->pd_restore && !battmgr->pd_restore_fcc) ||
+	    !battmgr->pd_restore_failures ||
+	    !time_before(jiffies, battmgr->pd_restore_retry))
+		return false;
+	if (!battmgr->pd_restore)
+		return true;
+	ret = qcom_battmgr_get_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+					USB_VOLT_NOW, &vbus);
+	if (ret) {
+		dev_warn_ratelimited(battmgr->dev,
+				     "PD: read VBUS during restore backoff failed: %d\n",
+				     ret);
+		return true;
+	}
+	return vbus >= PD_VBUS_RISEN_UV;
+}
+
 static unsigned int qcom_battmgr_pd_update(struct qcom_battmgr *battmgr)
 {
 	struct qcom_battmgr_pd_source src = { .battmgr = battmgr };
 	struct erhai_probe_status status = {};
 	bool stable, ufcs_active, tail, probe_idle, prefer_pps, dedicated, can_probe, can_probe_pumps;
 	bool serial_source, detached, qc, try_qc, caps_changed, current_changed = false;
-	bool inhibit_applied, inhibit_stop, suspended;
+	bool inhibit_applied, inhibit_stop, suspended, pd_restore_deferred;
 	u32 online, type = POWER_SUPPLY_USB_TYPE_UNKNOWN, health, vbat, vbus, ua, real_type;
 	int ret;
 
@@ -2284,6 +2317,8 @@ static unsigned int qcom_battmgr_pd_update(struct qcom_battmgr *battmgr)
 		return PD_POLL_MS;
 	if (test_and_clear_bit(PD_EVENT_SERVICE_RESET, &battmgr->pd_events)) {
 		battmgr->pd_restore_fcc = false;
+		battmgr->pd_restore_failures = 0;
+		battmgr->pd_restore_retry = 0;
 		battmgr->aicl_done = false;
 		qcom_battmgr_buck_invalidate(battmgr);
 		battmgr->buck.next_sample = jiffies;
@@ -2339,6 +2374,7 @@ read_source:
 	 */
 	suspended = READ_ONCE(battmgr->pps_suspended);
 	inhibit_applied = false;
+	pd_restore_deferred = false;
 	if (online && !detached && READ_ONCE(battmgr->inhibit_charge) &&
 	    battmgr->charge_inhibited && !battmgr->charge_error) {
 		bool pump_was_active = qcom_battmgr_pps_running(battmgr) ||
@@ -2365,8 +2401,18 @@ read_source:
 		const char *reason = status.connector_blocked ? "connector blocked" :
 				     "charge inhibited";
 
-		if (qcom_battmgr_pd_stop(battmgr, false, reason))
+		if (qcom_battmgr_pd_restore_wait(battmgr)) {
 			inhibit_applied = false;
+			pd_restore_deferred = true;
+		} else if (qcom_battmgr_pd_stop(battmgr, false, reason)) {
+			battmgr->pd_restore_retry =
+				qcom_battmgr_probe_retry(&battmgr->pd_restore_failures);
+			inhibit_applied = false;
+			pd_restore_deferred = true;
+		} else {
+			battmgr->pd_restore_failures = 0;
+			battmgr->pd_restore_retry = 0;
+		}
 	}
 	scoped_guard(spinlock_irqsave, &battmgr->notify_lock) {
 		if (test_bit(PD_EVENT_DETACH, &battmgr->pd_events))
@@ -2451,6 +2497,8 @@ read_source:
 			return PD_POLL_MS;
 		}
 		battmgr->pd_state = PD_IDLE;
+		battmgr->pd_restore_failures = 0;
+		battmgr->pd_restore_retry = 0;
 		battmgr->pd_logged = false;
 		set_bit(PD_EVENT_CAPS, &battmgr->pd_events);
 		if (!online) {
@@ -2753,8 +2801,15 @@ fixed_contract:
 
 	if (battmgr->pd_state == PD_FAILED) {
 		if (battmgr->pd_restore_fcc || battmgr->pd_restore) {
-			if (qcom_battmgr_pd_stop(battmgr, false, "pending restore"))
-				return PD_POLL_MS;
+			if (pd_restore_deferred || qcom_battmgr_pd_restore_wait(battmgr))
+				return CHARGE_CTRL_POLL_MS;
+			if (qcom_battmgr_pd_stop(battmgr, false, "pending restore")) {
+				battmgr->pd_restore_retry =
+					qcom_battmgr_probe_retry(&battmgr->pd_restore_failures);
+				return CHARGE_CTRL_POLL_MS;
+			}
+			battmgr->pd_restore_failures = 0;
+			battmgr->pd_restore_retry = 0;
 			battmgr->pd_state = PD_FAILED;
 		}
 		if (time_before(jiffies, battmgr->pd_since + msecs_to_jiffies(PD_CONFIG_TIMEOUT_MS)))
